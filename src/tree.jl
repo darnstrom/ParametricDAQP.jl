@@ -455,12 +455,15 @@ that are saturated at a limit only have to be separated from other regions if th
 would not reach the limit. This often gives much smaller trees, and the tree is still exact.
 With `clipping=:auto` (default), clipping is used if the outputs have limits.
 
+With `max_error > 0`, the outputs of the tree are allowed to differ by at most `max_error` (in the
+units of the outputs) from the solution. This can reduce the number of nodes significantly.
+
 With `certify=true` (default), the error of the tree is certified with [`certify_tree`](@ref), and a
-warning is given if the tree does not give the solution in `sol`.
+warning is given if the tree does not give the solution in `sol` (up to `max_error`).
 """
 function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals=1e12,
         dual=false, clipping=:auto, balancing_level=0, hp_tol=1e-8, fb_tol=1e-5,
-        certify=true)
+        certify=true, max_error=0.0)
     if sol.status != :Solved
         verbose > 0 && @warn "Cannot build binary search tree. Solution status: $(sol.status)"
         return nothing
@@ -469,6 +472,10 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
         lims = sol.problem.out_lims
         clipping = !dual && !isempty(sol.CRs) && !isempty(lims) &&
             size(lims,1) == size(sol.CRs[1].z,2) && any(abs.(lims) .< 1e29)
+    end
+    if dual && max_error > 0
+        @warn "max_error is not supported when dual variables are included and is set to 0"
+        max_error = 0.0
     end
     verbose > 0 && @info "Building binary search tree"
 
@@ -556,19 +563,19 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
     get_fbid = s->Set{Int}(fb_ids[s])
     Nhp0 = size(hps,2) # (halfplanes after this are cuts for clipping)
 
-    # Feedback that is compatible with all regions in a cell (with clipping), or 0 if there is none.
-    # Region i is compatible with feedback F if, for each output, its law equals that of F or it is
-    # saturated at a limit that the output of F reaches in the intersection of the cell and region i.
+    # Feedback that is compatible with all regions in a cell, or 0 if there is none.
+    # Region i is compatible with feedback F if, for each output, its law equals that of F or
+    #  - it is saturated at a limit that the output of F reaches in the intersection of the cell and region i
+    #    (with clipping), or
+    #  - the output of F differs by at most max_error in the intersection of the cell and region i.
     # If there is a single unsaturated feedback F and it is only incompatible since its output k does
     # not reach the limit of a saturated region, the halfplane "output k of F at the limit" is also
     # returned: it separates the part of the region where clipping F is exact.
-    function compatible_feedback(regs, cell)
+    function compatible_feedback(regs, cell, wits)
+        (clipping || max_error > 0) || return 0, nothing
         ids = findall(regs)
-        cands = unique(fb_ids[ids])
-        (!clipping || length(cands) > 4) && return 0, nothing
-        single_unsat = length(unique(filter(>(0),prim_ids[ids]))) == 1
-        cut = nothing
-        nth = size(hps,1)-1
+        cands = sort(unique(fb_ids[ids]), by = f->-count(==(f),view(fb_ids,ids)))
+        nth, nz = size(hps,1)-1, size(fbs[1],2)
         Acell = reduce(hcat,[sgn*hps[1:nth,h] for (h,sgn) in cell]; init=zeros(nth,0))
         bcell = Float64[sgn*hps[end,h] for (h,sgn) in cell]
         function lp_min(c,i) # min c'θ over cell ∩ region i
@@ -576,32 +583,51 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
             x,_,exitflag,_ = DAQPBase.linprog(c,A,bu,fill(-1e30,length(bu)),zeros(Cint,length(bu)))
             return exitflag == 1 ? dot(c,x) : Inf
         end
-        for fid in sort(cands, by = f->-count(==(f),fb_ids[ids]))
-            F = fbs[fid]
-            ok = all(ids) do i
-                fb_ids[i] == fid && return true
-                G = CRs[i].z
-                all(1:size(G,2)) do k
-                    norm(F[:,k]-G[:,k],Inf) ≤ fb_tol && return true
-                    norm(G[1:end-1,k],Inf) ≤ fb_tol || return false
-                    size(lims,1) == size(G,2) || return false
-                    if abs(G[end,k]-lims[k,2]) ≤ fb_tol # upper limit
-                        lp_min(F[1:end-1,k],i) + F[end,k] ≥ lims[k,2] - 1e-8 && return true
-                        # cut: F_k'θ ≥ upper  <=>  -F_k'θ ≤ F_end - upper
-                        isnothing(cut) && (cut = [-F[1:end-1,k]; F[end,k]-lims[k,2]])
-                        return false
-                    elseif abs(G[end,k]-lims[k,1]) ≤ fb_tol # lower limit
-                        -lp_min(-F[1:end-1,k],i) + F[end,k] ≤ lims[k,1] + 1e-8 && return true
-                        # cut: F_k'θ ≤ lower
-                        isnothing(cut) && (cut = [F[1:end-1,k]; lims[k,1]-F[end,k]])
-                        return false
-                    end
-                    return false
+        # Returns (is output k compatible?, cut)
+        function compatible_output(F,i,k,tol)
+            G = CRs[i].z
+            norm(F[:,k]-G[:,k],Inf) ≤ fb_tol && return true, nothing
+            if clipping && norm(G[1:end-1,k],Inf) ≤ fb_tol
+                if abs(G[end,k]-lims[k,2]) ≤ fb_tol # upper limit
+                    lp_min(F[1:end-1,k],i) + F[end,k] ≥ lims[k,2] - max(1e-8,tol) && return true, nothing
+                    # cut: F_k'θ ≥ upper  <=>  -F_k'θ ≤ F_end - upper
+                    return false, [-F[1:end-1,k]; F[end,k]-lims[k,2]]
+                elseif abs(G[end,k]-lims[k,1]) ≤ fb_tol # lower limit
+                    -lp_min(-F[1:end-1,k],i) + F[end,k] ≤ lims[k,1] + max(1e-8,tol) && return true, nothing
+                    # cut: F_k'θ ≤ lower
+                    return false, [F[1:end-1,k]; lims[k,1]-F[end,k]]
                 end
             end
+            tol > 0 || return false, nothing
+            d = F[:,k]-G[:,k]
+            return -lp_min(-d[1:end-1],i) + d[end] ≤ tol && lp_min(d[1:end-1],i) + d[end] ≥ -tol, nothing
+        end
+        function is_compatible(fid,tol)
+            for i in ids, k in 1:nz
+                fb_ids[i] == fid && continue
+                ok, cut = compatible_output(fbs[fid],i,k,tol)
+                ok || return false, cut
+            end
+            return true, nothing
+        end
+
+        if max_error > 0
+            # Discard feedbacks with too large error at known points in the regions before solving LPs
+            lo, hi = clipping ? (lims[:,1], lims[:,2]) : (fill(-Inf,nz), fill(Inf,nz))
+            pts = [([wits[i];1.0], CRs[i].z'*[wits[i];1.0]) for i in ids if haskey(wits,i)]
+            ncheck = 0
+            for fid in cands
+                all(norm(clamp.(fbs[fid]'*θ,lo,hi)-z,Inf) ≤ max_error for (θ,z) in pts) || continue
+                first(is_compatible(fid,max_error)) && return fid, nothing
+                (ncheck += 1) == 8 && break
+            end
+        end
+        (!clipping || length(cands) > 4) && return 0, nothing
+        single_unsat = length(unique(filter(>(0),prim_ids[ids]))) == 1
+        for fid in cands
+            ok, cut = is_compatible(fid,0.0)
             ok && return fid, nothing
             single_unsat && !saturated_fb[fid] && return 0, cut # (cut for the unsaturated feedback)
-            cut = nothing
         end
         return 0, nothing
     end
@@ -665,7 +691,7 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
                     hp_list[next] = first(fb_cands)
                 else
                     new_branches = branches ∪ [(hp_id,hp_sign)]
-                    fid, cut = compatible_feedback(new_regs,new_branches)
+                    fid, cut = compatible_feedback(new_regs,new_branches,wits)
                     if fid > 0
                         jump_list[next] = 0 # pointing at root node -> leaf
                         hp_list[next] = fid
@@ -688,6 +714,14 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
     isempty(hp_list) && (fbs = fbs[[root]]) # Root is a leaf
     # Remove superfluous HPs
     hps,hp_list= remove_redundant_hps(hp_list,hps)
+    # Remove feedbacks that are not used in any leaf
+    if !dual && !isempty(hp_list)
+        N = length(hp_list)
+        used = sort(unique(c-N for c in children if c > N))
+        old2new = Dict(fid => k for (k,fid) in enumerate(used))
+        children = [c > N ? N+old2new[c-N] : c for c in children]
+        fbs = fbs[used]
+    end
 
     # Denormalize
     hps = denormalize(hps,sol.scaling,sol.translation;hps=true)
@@ -702,7 +736,7 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
     zlims = clipping ? sol.problem.out_lims : zeros(0,2)
     bst = BinarySearchTree(hps,fbs,hp_list,children,depth, fbs_dual, zlims)
     if certify
-        cert = certify_tree(bst, sol; verbose=0)
+        cert = certify_tree(bst, sol; tol=max_error+1e-6, verbose=0)
         cert.certified || @warn "The binary search tree does not give the correct solution everywhere" cert.max_error cert.worst
     end
     return bst

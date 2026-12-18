@@ -562,6 +562,18 @@ end
     # build_tree warns if the tree is not certified (here: an impossible feedback tolerance)
     @test_logs (:warn,r"does not give the correct solution") match_mode=:any ParametricDAQP.build_tree(sol;verbose=0,clipping=false,fb_tol=0.3)
     @test_logs ParametricDAQP.build_tree(sol;verbose=0,clipping=false)
+
+    # Approximate trees: smaller, with an error that is below max_error
+    for clipping in (false,true)
+        bst = ParametricDAQP.build_tree(sol;verbose=0,clipping)
+        bst_approx = ParametricDAQP.build_tree(sol;verbose=0,clipping,max_error=0.01)
+        cert = ParametricDAQP.certify_tree(bst_approx,sol;verbose=0,tol=0.01+1e-6)
+        @test cert.certified
+        @test cert.max_error > 1e-6
+        @test length(bst_approx.hp_list) < length(bst.hp_list)
+        N = length(bst_approx.hp_list) # All feedbacks are used
+        @test sort(unique(c-N for c in bst_approx.children if c > N)) == 1:length(bst_approx.feedbacks)
+    end
 end
 
 @testset "Folding of BST" begin
