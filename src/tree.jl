@@ -307,6 +307,14 @@ function is_inside(p,ws,m;tol=0.0)
     return true
 end
 
+# The n candidates with the lowest value of the criteria (or all that attain the minimum if n = 0)
+function best_candidates(criteria,splits,ids,n)
+    n == 0 && return reduce_candidates(criteria,splits,ids)
+    vals = [criteria(s) for s in splits]
+    best = partialsortperm(vals,1:min(n,length(vals)))
+    return vals[best[1]],splits[best],ids[best]
+end
+
 function reduce_candidates(criteria,splits,ids)
     vals = [criteria(s) for s in splits]
     min_val = minimum(vals)
@@ -314,8 +322,21 @@ function reduce_candidates(criteria,splits,ids)
     return min_val,splits[min_ids],ids[min_ids]
 end
 
+# The halfplanes in hp_ids that have regions in reg_ids on both sides, with different feedbacks.
+# Since the solution is continuous, only these are needed to separate the feedbacks in a node.
+# (All of hp_ids is returned if there are no such halfplanes, which could happen due to numerics.)
+function locally_separating(hp_ids, reg2hp, reg_ids, fb_ids)
+    neg, pos = Dict{Int,Int}(), Dict{Int,Int}() # first feedback on each side of the halfplanes
+    several = Set{Int}()                        # halfplanes with several feedbacks on one side
+    for i in findall(reg_ids), (h,sgn) in reg2hp[i]
+        get!(sgn == 1 ? pos : neg, h, fb_ids[i]) == fb_ids[i] || push!(several, h)
+    end
+    sep_ids = filter(h -> haskey(neg,h) && haskey(pos,h) && (neg[h] != pos[h] || h in several), hp_ids)
+    return isempty(sep_ids) ? hp_ids : sep_ids
+end
+
 function get_split(CRs,hps,reg2hp,reg_ids,pregs,nregs,branches,criterions,ws,hp_ids_bit;balancing_level=0,boxes=nothing,
-        witnesses=nothing, facet_regs=reg_ids, forced=0)
+        witnesses=nothing, facet_regs=reg_ids, forced=0, fb_ids=nothing, n_candidates=20)
     no_wits = (Dict{Int,Vector{Float64}}(), Dict{Int,Vector{Float64}}())
     if forced > 0 # Split with a given halfplane
         nr,pr,wits = classify_regions(CRs,hps,reg2hp,ws;reg_ids,hp_ids=[forced],branches,verbose=0,
@@ -334,13 +355,14 @@ function get_split(CRs,hps,reg2hp,reg_ids,pregs,nregs,branches,criterions,ws,hp_
         hp_ids_bit[first(b)] = false
     end
     hp_ids = findall(hp_ids_bit)
+    isnothing(fb_ids) || (hp_ids = locally_separating(hp_ids, reg2hp, reg_ids, fb_ids))
 
     splits = [(reg_ids .* nregs[i], reg_ids .* pregs[i]) for i in hp_ids]
     isempty(splits) && return hp_ids, (falses(0),falses(0)), no_wits
 
     # Use heuristic to find candidates
     if(length(branches) >= balancing_level || length(branches) == 0)
-        min_val,splits,hp_ids = reduce_candidates(criterions[1],splits,hp_ids)
+        min_val,splits,hp_ids = best_candidates(criterions[1],splits,hp_ids,length(branches) == 0 ? 0 : n_candidates)
     else
         min_val = Inf
     end
@@ -512,6 +534,10 @@ that are saturated at a limit only have to be separated from other regions if th
 would not reach the limit. This often gives much smaller trees, and the tree is still exact.
 With `clipping=:auto` (default), clipping is used if the outputs have limits.
 
+In each node, the `n_candidates` most promising halfplanes are compared exactly. A larger number often
+gives slightly fewer nodes, but takes longer. With `n_candidates=0`, only halfplanes that are tied for
+being the most promising are compared.
+
 With `max_error > 0`, the outputs of the tree are allowed to differ by at most `max_error` (in the
 units of the outputs) from the solution. This can reduce the number of nodes significantly.
 
@@ -520,7 +546,7 @@ warning is given if the tree does not give the solution in `sol` (up to `max_err
 """
 function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals=1e12,
         dual=false, clipping=:auto, balancing_level=0, hp_tol=1e-8, fb_tol=1e-5,
-        certify=true, max_error=0.0)
+        certify=true, max_error=0.0, n_candidates=20)
     if sol.status != :Solved
         verbose > 0 && @warn "Cannot build binary search tree. Solution status: $(sol.status)"
         return nothing
@@ -699,7 +725,7 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
             for (b,(reg_ids, branches, _, witnesses, forced)) in enumerate(batch)
                 splits[b] = get_split(CRs,hps,reg2hp,reg_ids,pregs,nregs,branches,criterions_t[1],ws,
                                       hp_ids_bit_t[1]; balancing_level, boxes, witnesses,
-                                      facet_regs=facet_regions(reg_ids), forced)
+                                      facet_regs=facet_regions(reg_ids), forced, fb_ids, n_candidates)
             end
         else
             pool = Channel{Int}(nt); foreach(k->put!(pool,k), 1:nt)
@@ -708,7 +734,7 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
                 reg_ids, branches, _, witnesses, forced = batch[b]
                 splits[b] = get_split(CRs,hps,reg2hp,reg_ids,pregs,nregs,branches,criterions_t[k],ws[k],
                                       hp_ids_bit_t[k]; balancing_level, boxes, witnesses,
-                                      facet_regs=facet_regions(reg_ids), forced)
+                                      facet_regs=facet_regions(reg_ids), forced, fb_ids, n_candidates)
                 put!(pool,k)
             end
         end
