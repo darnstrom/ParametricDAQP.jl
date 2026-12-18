@@ -88,58 +88,188 @@ function get_feedbacks(CRs; tol=1e-5)
     return Z, ids
 end
 
-function classify_regions(CRs,hps, reg2hp, ws; reg_ids = nothing, hp_ids = nothing, branches = nothing, verbose=1)
+# Bounding box and Chebyshev center of each region (2n_θ+1 LPs per region), used to decide
+# classifications without solving LPs
+function region_boxes(CRs)
+    nth = size(CRs[1].Ath,1)
+    boxes = Vector{NTuple{2,Vector{Float64}}}(undef,length(CRs))
+    centers = Vector{Vector{Float64}}(undef,length(CRs))
+    radii = zeros(length(CRs))
+    c = zeros(nth)
+    for (i,cr) in enumerate(CRs)
+        lo, hi = fill(-Inf,nth), fill(Inf,nth)
+        A, bu = Matrix(cr.Ath'), cr.bth
+        bl, sense = fill(-1e30,length(bu)+1), zeros(Cint,length(bu)+1)
+        for d in 1:nth, s in (1,-1)
+            c .= 0; c[d] = s
+            x,_,exitflag,_ = DAQPBase.linprog(c,A,bu,bl[1:end-1],sense[1:end-1])
+            exitflag == 1 || continue
+            s == 1 ? (lo[d] = x[d]) : (hi[d] = x[d])
+        end
+        boxes[i] = (lo,hi)
+        # Chebyshev center: max r s.t. Aθ + r‖aᵢ‖ ≤ b, r ≤ 1
+        Ac = [A [norm(view(A,k,:)) for k in 1:size(A,1)]; zeros(1,nth) 1.0]
+        x,_,exitflag,_ = DAQPBase.linprog([zeros(nth);-1.0],Ac,[bu;1.0],bl,sense)
+        centers[i], radii[i] = exitflag == 1 ? (x[1:nth], x[end]) : (zeros(0), 0.0)
+    end
+    return (boxes=boxes, centers=centers, radii=radii)
+end
+
+# Classify the regions w.r.t. the halfplanes a'θ ≤ b (each region shrunk by eps_gap):
+#   nregs[j][i]: region i has points with a'θ ≥ b + eps_gap
+#   pregs[j][i]: region i has points with a'θ ≤ b - eps_gap
+# Each case is decided by an LP, unless it can be decided beforehand by
+#   - the bounding box of the region (infeasible),
+#   - the global classification nregs0/pregs0 when branches are given (infeasible, since the
+#     region intersected with the branches is a subset of the region),
+#   - the Chebyshev center or the point stored in the region (feasible).
+# The regions are classified in parallel, with one workspace in wss per thread.
+function classify_regions(CRs,hps, reg2hp, wss; reg_ids = nothing, hp_ids = nothing, branches = nothing, verbose=1,
+        boxes = nothing, nregs0 = nothing, pregs0 = nothing, witnesses = nothing, collect_witnesses = false,
+        min_parallel_work = 5000)
+    wss isa AbstractVector || (wss = [wss])
     eps_gap=1e-6+1e-12
     reg_ids = isnothing(reg_ids) ?  (1:length(CRs)) : findall(reg_ids)
     isnothing(hp_ids) && (hp_ids = 1:size(hps,2))
     nth, nh = size(hps,1)-1, length(hp_ids)
-
     nR = length(CRs)
-    nregs = [falses(nR) for _ in 1:nh]
-    pregs = [falses(nR) for _ in 1:nh]
-
+    # Results for the regions in reg_ids (Bool instead of bits => no data races between threads)
+    pos = zeros(Int,nR); pos[reg_ids] = 1:length(reg_ids)
+    nmat, pmat = zeros(Bool,nh,length(reg_ids)), zeros(Bool,nh,length(reg_ids))
+    # Points that show that a region has points on a side of a halfplane (and within the branches)
+    wn = collect_witnesses ? fill(NaN,nth,nh,length(reg_ids)) : nothing
+    wp = collect_witnesses ? fill(NaN,nth,nh,length(reg_ids)) : nothing
 
     # If the workspace cannot fit all branches, only the most recent ones are used (gives a conservative classification)
-    nbr = isnothing(branches) ? 0 : min(length(branches), size(ws.A,2)-1-maximum(length(CRs[i].bth) for i in reg_ids;init=0))
-    if !isnothing(branches)
-        for i = 1:nbr
-            (hid,hsign) = branches[end-nbr+i]
-            @views ws.A[:,1+i] .= hsign.*hps[1:nth,hid]
-            ws.b[1+i] = hsign*hps[end,hid]-eps_gap
-        end
+    nbr = isnothing(branches) ? 0 : min(length(branches), size(wss[1].A,2)-1-maximum(length(CRs[i].bth) for i in reg_ids;init=0))
+    nw = (length(reg_ids)*nh ≥ min_parallel_work) ? length(wss) : 1
+    for ws in wss[1:nw], i = 1:nbr
+        (hid,hsign) = branches[end-nbr+i]
+        @views ws.A[:,1+i] .= hsign.*hps[1:nth,hid]
+        ws.b[1+i] = hsign*hps[end,hid]-eps_gap
     end
 
-    @showprogress enabled = (verbose >= 2) desc="Presplitting" for i in reg_ids
-        mi = length(CRs[i].bth)
-        ws.A[:,1+nbr+1:1+nbr+mi] = CRs[i].Ath
-        ws.b[1+nbr+1:1+nbr+mi] = CRs[i].bth .-eps_gap
-
-        for (j,hj) in enumerate(hp_ids)
-            # First check if the hp is a facet of the region
-            asign = get(reg2hp[i], hj, nothing)
-            if !isnothing(asign) # hp is a facet of the region
-                if asign == 1
-                    pregs[j][i] = true
-                else
-                    nregs[j][i] = true
-                end
-                continue
+    prog = Progress(length(reg_ids); enabled = (verbose >= 2), desc="Presplitting")
+    if nw == 1
+        for i in reg_ids
+            classify_region!(nmat,pmat,i,wss[1],CRs,hps,reg2hp,hp_ids,nbr,branches,boxes,nregs0,pregs0,eps_gap,
+                             witnesses,wn,wp,pos[i])
+            next!(prog)
+        end
+    else
+        chunks = collect(Iterators.partition(reg_ids, max(1,cld(length(reg_ids),8nw))))
+        pool = Channel{Int}(nw); foreach(k->put!(pool,k), 1:nw)
+        Threads.@threads :dynamic for chunk in chunks
+            k = take!(pool)
+            for i in chunk
+                classify_region!(nmat,pmat,i,wss[k],CRs,hps,reg2hp,hp_ids,nbr,branches,boxes,nregs0,pregs0,eps_gap,
+                                 witnesses,wn,wp,pos[i])
+                next!(prog)
             end
-
-            @views slack = isnothing(branches) ? hps[1:end-1,hj]'*CRs[i].th-hps[end,hj] : NaN
-
-            # Negative
-            @views ws.A[:,1] .= .-hps[1:nth,hj]
-            @views ws.b[1] = -hps[end,hj]-eps_gap
-            (slack > eps_gap || isfeasible(ws.p, 1+nbr+mi, 0)) && (nregs[j][i] = true)
-
-            # Positive
-            @views ws.A[:,1] = hps[1:nth,hj]
-            @views ws.b[1] = hps[end,hj]-eps_gap
-            (slack < -eps_gap || isfeasible(ws.p, 1+nbr+mi, 0)) && (pregs[j][i] = true)
+            put!(pool,k)
         end
     end
-    return nregs,pregs
+    finish!(prog)
+    nregs, pregs = [falses(nR) for _ in 1:nh], [falses(nR) for _ in 1:nh]
+    for j in 1:nh
+        nregs[j][reg_ids] = view(nmat,j,:)
+        pregs[j][reg_ids] = view(pmat,j,:)
+    end
+    collect_witnesses || return nregs, pregs
+    return nregs, pregs, (wn=wn, wp=wp, pos=pos)
+end
+
+function classify_region!(nmat,pmat,i,ws,CRs,hps,reg2hp,hp_ids,nbr,branches,boxes,nregs0,pregs0,eps_gap,
+                          witnesses=nothing,wn=nothing,wp=nothing,k=0)
+    box_tol = 1e-9
+    nth = size(hps,1)-1
+    mi = length(CRs[i].bth)
+    ws.A[:,1+nbr+1:1+nbr+mi] = CRs[i].Ath
+    ws.b[1+nbr+1:1+nbr+mi] = CRs[i].bth .-eps_gap
+    m = 1+nbr+mi
+
+    # Points inside the region (shrunk) and the branches decide feasible cases without LPs.
+    # (Without branches, the point of the region is used as in earlier versions)
+    th = CRs[i].th
+    th_inside = !isnothing(branches) && is_inside(th,ws,m)
+    ct = isnothing(boxes) ? th : boxes.centers[i]
+    ct_inside = !isnothing(boxes) && boxes.radii[i] > eps_gap && is_inside(ct,ws,m)
+    w = isnothing(witnesses) ? th : get(witnesses,i,th)
+    w_inside = !isnothing(witnesses) && haskey(witnesses,i) && is_inside(w,ws,m;tol=1e-10)
+
+    for (j,hj) in enumerate(hp_ids)
+        # First check if the hp is a facet of the region
+        asign = get(reg2hp[i], hj, nothing)
+        if !isnothing(asign) # hp is a facet of the region
+            if asign == 1
+                pmat[j,k] = true
+            else
+                nmat[j,k] = true
+            end
+            continue
+        end
+        a, b = view(hps,1:nth,hj), hps[end,hj]
+
+        # Cases that are infeasible
+        neg_possible, pos_possible = true, true
+        if !isnothing(boxes)
+            lo,hi = boxes.boxes[i]
+            amax, amin = 0.0, 0.0
+            for d in 1:nth
+                amax += max(a[d]*lo[d],a[d]*hi[d])
+                amin += min(a[d]*lo[d],a[d]*hi[d])
+            end
+            amax < b + eps_gap - box_tol && (neg_possible = false)
+            amin > b - eps_gap + box_tol && (pos_possible = false)
+        end
+        if !isnothing(branches) && !isnothing(nregs0)
+            nregs0[hj][i] || (neg_possible = false)
+            pregs0[hj][i] || (pos_possible = false)
+        end
+
+        # Cases that are feasible
+        slack = length(th) == nth ? dot(a,th)-b : NaN
+        slack_ct = ct_inside ? dot(a,ct)-b : NaN
+        slack_w = w_inside ? dot(a,w)-b : NaN
+        neg_pt = (isnothing(branches) ? (slack > eps_gap ? th : nothing) : (th_inside && slack ≥ eps_gap ? th : nothing))
+        isnothing(neg_pt) && slack_ct ≥ eps_gap && (neg_pt = ct)
+        isnothing(neg_pt) && slack_w ≥ eps_gap && (neg_pt = w)
+        pos_pt = (isnothing(branches) ? (slack < -eps_gap ? th : nothing) : (th_inside && slack ≤ -eps_gap ? th : nothing))
+        isnothing(pos_pt) && slack_ct ≤ -eps_gap && (pos_pt = ct)
+        isnothing(pos_pt) && slack_w ≤ -eps_gap && (pos_pt = w)
+
+        # Negative
+        if neg_possible
+            @views ws.A[:,1] .= .-a
+            ws.b[1] = -b-eps_gap
+            if !isnothing(neg_pt) || isfeasible(ws.p, m, 0)
+                nmat[j,k] = true
+                isnothing(wn) || (wn[:,j,k] .= isnothing(neg_pt) ? daqp_point(ws.p,nth) : neg_pt)
+            end
+        end
+        # Positive
+        if pos_possible
+            @views ws.A[:,1] .= a
+            ws.b[1] = b-eps_gap
+            if !isnothing(pos_pt) || isfeasible(ws.p, m, 0)
+                pmat[j,k] = true
+                isnothing(wp) || (wp[:,j,k] .= isnothing(pos_pt) ? daqp_point(ws.p,nth) : pos_pt)
+            end
+        end
+    end
+end
+
+function daqp_point(p,n)
+    dws = unsafe_load(Ptr{DAQPBase.Workspace}(p))
+    return unsafe_wrap(Vector{Float64}, dws.u, n, own=false)
+end
+
+function is_inside(p,ws,m;tol=0.0)
+    length(p) == size(ws.A,1) || return false
+    for k in 2:m
+        dot(view(ws.A,:,k),p) ≤ ws.b[k] + tol || return false
+    end
+    return true
 end
 
 function reduce_candidates(criteria,splits,ids)
@@ -149,7 +279,9 @@ function reduce_candidates(criteria,splits,ids)
     return min_val,splits[min_ids],ids[min_ids]
 end
 
-function get_split(CRs,hps,reg2hp,reg_ids,pregs,nregs,branches,criterions,ws,hp_ids_bit;balancing_level=0)
+function get_split(CRs,hps,reg2hp,reg_ids,pregs,nregs,branches,criterions,ws,hp_ids_bit;balancing_level=0,boxes=nothing,
+        witnesses=nothing)
+    no_wits = (Dict{Int,Vector{Float64}}(), Dict{Int,Vector{Float64}}())
     fill!(hp_ids_bit,false)
     for i in findall(reg_ids)
         for hp in reg2hp[i]
@@ -162,7 +294,7 @@ function get_split(CRs,hps,reg2hp,reg_ids,pregs,nregs,branches,criterions,ws,hp_
     hp_ids = findall(hp_ids_bit)
 
     splits = [(reg_ids .* nregs[i], reg_ids .* pregs[i]) for i in hp_ids]
-    isempty(splits) && return hp_ids, (falses(0),falses(0))
+    isempty(splits) && return hp_ids, (falses(0),falses(0)), no_wits
 
     # Use heuristic to find candidates
     if(length(branches) >= balancing_level || length(branches) == 0)
@@ -171,15 +303,22 @@ function get_split(CRs,hps,reg2hp,reg_ids,pregs,nregs,branches,criterions,ws,hp_
         min_val = Inf
     end
     if length(branches) > 0 && min_val > 1# Compute the actual split
-        splits = tuple.(classify_regions(CRs,hps,reg2hp,ws;reg_ids,hp_ids,branches,verbose=0)...)
+        nr,pr,wits = classify_regions(CRs,hps,reg2hp,ws;reg_ids,hp_ids,branches,verbose=0,
+                                      boxes, nregs0=nregs, pregs0=pregs, witnesses, collect_witnesses=true)
+        splits = tuple.(nr,pr)
+        cls_hp_ids = hp_ids
         for c in criterions
             min_val,splits,hp_ids = reduce_candidates(c,splits,hp_ids)
             length(splits) == 1 && break
         end
+        # Points in the regions of the two children (used in the classification of the children)
+        j = findfirst(==(hp_ids[1]),cls_hp_ids)
+        new_nregs, new_pregs = splits[1]
+        wneg = Dict(i => wits.wn[:,j,wits.pos[i]] for i in findall(new_nregs) if !isnan(wits.wn[1,j,wits.pos[i]]))
+        wpos = Dict(i => wits.wp[:,j,wits.pos[i]] for i in findall(new_pregs) if !isnan(wits.wp[1,j,wits.pos[i]]))
+        return hp_ids[1], splits[1], (wneg, wpos)
     end
-    hp_id = hp_ids[1]
-    new_nregs, new_pregs = splits[1]
-    return hp_ids[1], splits[1]
+    return hp_ids[1], splits[1], no_wits
 end
 
 function setup_daqp_workspace(n_theta, nc_max = 250)
@@ -288,10 +427,12 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
         return nothing
     end
 
-    ws = setup_daqp_workspace(sol.problem.n_theta, max(250,2*maximum(length(cr.bth) for cr in CRs)+1))
+    nc_max = max(250,2*maximum(length(cr.bth) for cr in CRs)+1)
+    ws = [setup_daqp_workspace(sol.problem.n_theta, nc_max) for _ in 1:Threads.nthreads()]
 
     # Do initial classification
-    nregs,pregs = classify_regions(CRs,hps,reg2hp,ws;verbose)
+    boxes = region_boxes(CRs)
+    nregs,pregs = classify_regions(CRs,hps,reg2hp,ws;verbose,boxes)
 
     function get_extream_fbs(splits::Tuple{BitVector,BitVector}, fb_ids, seen_buffer, extreama)
         s_left, s_right = splits
@@ -309,59 +450,79 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
         return sum(seen_buffer)
     end
 
-    seen_buffer = [false for _ in 1:length(fbs)]
-    hp_ids_bit = falses(size(hps,2))
-
-    main_criterion = (Nr == nfbs) ? s->max(sum.(s)...) : s->get_extream_fbs(s,fb_ids,seen_buffer,max)
-
+    # Buffers and criteria for each thread (nodes are split in parallel)
+    function get_criterions()
+        seen_buffer = [false for _ in 1:length(fbs)]
+        main_criterion = (Nr == nfbs) ? s->max(sum.(s)...) : s->get_extream_fbs(s,fb_ids,seen_buffer,max)
+        return dual ? [x->max(sum.(x)...)] :  [main_criterion,
+                                               s->sum(s[1] .& s[2]),
+                                               s->max(sum.(s)...),
+                                               s->get_extream_fbs(s,fb_ids,seen_buffer,min)]
+    end
+    nt = length(ws)
+    criterions_t = [get_criterions() for _ in 1:nt]
+    hp_ids_bit_t = [falses(size(hps,2)) for _ in 1:nt]
 
     get_fbid = s->Set{Int}(fb_ids[s])
-    criterions = dual ? [x->max(sum.(x)...)] :  [main_criterion,
-                                                 s->sum(s[1] .& s[2]),
-                                                 s->max(sum.(s)...),
-                                                 s->get_extream_fbs(s,fb_ids,seen_buffer,min)]
     # Start exploration
     hp_list, jump_list = Int[0],Int[0]
     depth = 0
-    U = [(trues(length(CRs)),[],1)]
+    U = [(trues(length(CRs)),[],1,Dict{Int,Vector{Float64}}())]
     while !isempty(U)
-        reg_ids, branches, self_id = pop!(U) # DFS, since the final layout is determined in fold_tree
-        depth = max(depth,length(branches))
-        verbose >= 2 && length(U) % 50 == 0 && print_tree_build(U,jump_list,depth)
-        # Get halfplane to cut
-        hp_id, (new_nregs, new_pregs) = get_split(CRs,hps,reg2hp,reg_ids,pregs,nregs,branches,criterions,ws,
-                                                  hp_ids_bit; balancing_level)
-        if isempty(hp_id) # Should never happen, but might due to numerics
-            jump_list[self_id] = 0 # pointing at root node -> leaf
-            hp_list[self_id] = first(get_fbid(reg_ids))
-            @debug "Superfluous branch -> might be due to bad numerics"
-            continue
+        # Split a batch of nodes in parallel (DFS order, since the final layout is determined in fold_tree)
+        batch = [pop!(U) for _ in 1:min(length(U), 4nt)]
+        splits = Vector{Any}(undef,length(batch))
+        if length(batch) == 1 || nt == 1 # (the classification of a single node is parallelized instead)
+            for (b,(reg_ids, branches, _, witnesses)) in enumerate(batch)
+                splits[b] = get_split(CRs,hps,reg2hp,reg_ids,pregs,nregs,branches,criterions_t[1],ws,
+                                      hp_ids_bit_t[1]; balancing_level, boxes, witnesses)
+            end
+        else
+            pool = Channel{Int}(nt); foreach(k->put!(pool,k), 1:nt)
+            Threads.@threads :dynamic for b in eachindex(batch)
+                k = take!(pool)
+                reg_ids, branches, _, witnesses = batch[b]
+                splits[b] = get_split(CRs,hps,reg2hp,reg_ids,pregs,nregs,branches,criterions_t[k],ws[k],
+                                      hp_ids_bit_t[k]; balancing_level, boxes, witnesses)
+                put!(pool,k)
+            end
         end
+        for ((reg_ids, branches, self_id, _), split) in zip(batch, splits)
+            hp_id, (new_nregs, new_pregs), (wneg, wpos) = split
+            depth = max(depth,length(branches))
+            verbose >= 2 && length(U) % 50 == 0 && print_tree_build(U,jump_list,depth)
+            if isempty(hp_id) # Should never happen, but might due to numerics
+                jump_list[self_id] = 0 # pointing at root node -> leaf
+                hp_list[self_id] = first(get_fbid(reg_ids))
+                @debug "Superfluous branch -> might be due to bad numerics"
+                continue
+            end
 
-        # Update tree for current node
-        next_id = length(hp_list)+1
-        hp_list[self_id] = hp_id
-        jump_list[self_id] = next_id-self_id
+            # Update tree for current node
+            next_id = length(hp_list)+1
+            hp_list[self_id] = hp_id
+            jump_list[self_id] = next_id-self_id
 
-        # Make room for the two new nodes that are spawned
-        push!(hp_list,0,0)
-        push!(jump_list,0,0)
+            # Make room for the two new nodes that are spawned
+            push!(hp_list,0,0)
+            push!(jump_list,0,0)
 
-        # Spawn new nodes
-        for (new_regs,new_regs_comp,next, hp_sign) in [(new_nregs,new_pregs,next_id,-1), (new_pregs,new_nregs,next_id+1,1)]
-            fb_cands = get_fbid(new_regs)
-            if length(fb_cands) == 0
-                @debug "Empty region -> Defaulting to leaf node"
-                @debug "" min_val findall(new_nregs) findall(new_pregs) findall(reg_ids) branches
-                jump_list[next] = 0 # pointing at root node -> leaf
-                # Try to pick region that "disappeared", otherwise pick first region in parent
-                reg_id  = isempty(fb_cands) ? findfirst(reg_ids) : findfirst(reg_ids .* .!new_regs_comp)
-                hp_list[next] = fb_ids[reg_id]
-            elseif length(fb_cands) > 1
-                push!(U,(new_regs,branches ∪ [(hp_id,hp_sign)], next))
-            else
-                jump_list[next] = 0 # pointing at root node -> leaf
-                hp_list[next] = first(fb_cands)
+            # Spawn new nodes
+            for (new_regs,new_regs_comp,next, hp_sign, wits) in [(new_nregs,new_pregs,next_id,-1,wneg), (new_pregs,new_nregs,next_id+1,1,wpos)]
+                fb_cands = get_fbid(new_regs)
+                if length(fb_cands) == 0
+                    @debug "Empty region -> Defaulting to leaf node"
+                    @debug "" min_val findall(new_nregs) findall(new_pregs) findall(reg_ids) branches
+                    jump_list[next] = 0 # pointing at root node -> leaf
+                    # Try to pick region that "disappeared", otherwise pick first region in parent
+                    reg_id  = isempty(fb_cands) ? findfirst(reg_ids) : findfirst(reg_ids .* .!new_regs_comp)
+                    hp_list[next] = fb_ids[reg_id]
+                elseif length(fb_cands) > 1
+                    push!(U,(new_regs,branches ∪ [(hp_id,hp_sign)], next, wits))
+                else
+                    jump_list[next] = 0 # pointing at root node -> leaf
+                    hp_list[next] = first(fb_cands)
+                end
             end
         end
     end
@@ -380,7 +541,7 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
     fbs_dual = dual ?  get_duals(CRs,sol) : Matrix{Float64}[] # XXX sparse representation makes C-code messy...
 
     # Cleanup
-    DAQPBase.free_c_workspace(ws.p)
+    foreach(w->DAQPBase.free_c_workspace(w.p), ws)
 
     zlims = clipping ? sol.problem.out_lims : zeros(0,2)
     return BinarySearchTree(hps,fbs,hp_list,children,depth, fbs_dual, zlims)
