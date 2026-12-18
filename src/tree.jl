@@ -92,29 +92,36 @@ function merge_saturated(fbs, fb_ids, lims; tol=1e-5)
     return new_fbs, old2new[fb_ids]
 end
 
+# Group the regions by feedback: two feedbacks are the same if ‖z_i-z_j‖∞ ≤ tol (with transitivity).
+# (Rounding to a grid with spacing tol would split identical feedbacks that lie close to a grid line.)
+# Candidates are found by sorting on sum(z), which differs by at most length(z)*tol for equal feedbacks.
 function get_feedbacks(CRs; tol=1e-5)
     isempty(CRs) && return nothing
+    n = length(CRs)
+    s = [sum(cr.z) for cr in CRs]
+    order = sortperm(s)
+    window = length(CRs[1].z)*tol
 
-    z_length = prod(size(CRs[1].z))
-
-    z_map = Dict{NTuple{z_length, Int}, Int}()
-    Z = Matrix{Float64}[]
-    ids = Int[]
-    sizehint!(ids, length(CRs)) # Pre-allocate space for ids
-
-    for cr in CRs
-        z_grid_tuple = ntuple(i -> Int(floor(cr.z[i] / tol)), z_length)
-        id = get(z_map, z_grid_tuple, 0)
-
-        if id == 0 # New unique mapping found
-            push!(Z, cr.z)
-            id = length(Z)
-            z_map[z_grid_tuple] = id
+    parent = collect(1:n)
+    find(i) = (while parent[i] != i; parent[i] = parent[parent[i]]; i = parent[i]; end; i)
+    for (k,i) in enumerate(order)
+        for l in k-1:-1:1
+            j = order[l]
+            s[i]-s[j] > window && break
+            norm(CRs[i].z-CRs[j].z,Inf) ≤ tol && (parent[find(i)] = find(j))
         end
-
-        push!(ids, id)
     end
 
+    # Number the feedbacks in order of first appearance, represented by the first region
+    root2id = Dict{Int,Int}()
+    Z = Matrix{Float64}[]
+    ids = Vector{Int}(undef,n)
+    for i in 1:n
+        ids[i] = get!(root2id, find(i)) do
+            push!(Z, CRs[i].z)
+            length(Z)
+        end
+    end
     return Z, ids
 end
 

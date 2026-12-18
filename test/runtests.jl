@@ -485,6 +485,17 @@ end
     end
 end
 
+@testset "Grouping of feedbacks" begin
+    # Copies on different sides of a grid line (multiple of tol) are the same feedback
+    Zs = [[1.0 0.5; 0.0 2.0], [0.3 0.5; 0.0 2.0], [1.0-1e-12 0.5+1e-12; -1e-12 2.0], [1.0+1e-12 0.5-1e-12; 1e-12 2.0]]
+    fbs,ids = ParametricDAQP.get_feedbacks([(z=z,) for z in Zs])
+    @test ids == [1,2,1,1]
+    @test fbs == Zs[1:2]
+    # Same sum, but different feedbacks
+    _,ids = ParametricDAQP.get_feedbacks([(z=[1.0 2.0],), (z=[2.0 1.0],)])
+    @test ids == [1,2]
+end
+
 @testset "BST certification" begin
     # Random mpQP
     n,m,nth = 6,10,3
