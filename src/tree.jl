@@ -373,6 +373,8 @@ function setup_daqp_workspace(n_theta, nc_max = 250)
     DAQPBase.init_c_workspace_ldp(p,A,b,bl,sense;max_radius=n_theta/2)
     d_work = unsafe_load(Ptr{DAQPBase.Workspace}(p));
     unsafe_store!(Ptr{Cdouble}(d_work.settings+fieldoffset(DAQPBase.DAQPSettings,14)),1e-9); # sing_tol
+    # Should be much smaller than the gap (1e-6) used in the classification of regions
+    unsafe_store!(Ptr{Cdouble}(d_work.settings+fieldoffset(DAQPBase.DAQPSettings,1)),1e-9); # primal_tol
     return (p=p,A=A,b=b,bl=bl,sense=sense)
 end
 
