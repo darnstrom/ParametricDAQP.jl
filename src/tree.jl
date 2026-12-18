@@ -9,65 +9,66 @@ struct BinarySearchTree
     clipping::Matrix{Float64}
 end
 
-function get_halfplanes(CRs; tol=1e-5)
+# Collect the unique halfplanes a'θ ≤ b that are facets of the regions. reg2hp[i][h] is the sign with which
+# halfplane h appears in region i. Two facets give the same halfplane if [a;b] are equal up to sign and tol.
+# (tol should be small: different halfplanes can be close, while copies only differ by rounding errors.)
+# Candidates are found by sorting on |sum([a;b])|, which is independent of the sign and differs
+# by at most length([a;b])*tol for equal halfplanes.
+function get_halfplanes(CRs; tol=1e-8)
     nreg = length(CRs)
     nreg == 0 && return nothing
-
     dim = size(CRs[1].Ath, 1) + 1
 
-    hp_map = Dict{NTuple{dim, Int}, Int}()
-    hps = Vector{Vector{Float64}}()
-    reg2hp = [Dict{Int, Int}() for _ in 1:nreg]
-
-    # Reusable scratch buffer
-    grid_buffer = Vector{Int}(undef, dim)
-
-    for (reg_id, cr) in enumerate(CRs)
-        Ath,bth = cr.Ath,cr.bth
-        for i in 1:size(Ath, 2)
-            a = @view Ath[:, i]
-            b = bth[i]
-
-            # Box bound check
-            b == 1 && count(!iszero, a) == 1 && continue
-
-            nz_id = findfirst(!iszero, a)
-            isnothing(nz_id) && continue
-            asign = sign(a[nz_id])
-
-            # Fill buffer
-            for j in 1:(dim-1)
-                grid_buffer[j] = Int(floor((a[j] * asign) / tol))
-            end
-            grid_buffer[end] = Int(floor((b * asign) / tol))
-
-            key = Tuple(grid_buffer)
-
-            # Check if it exists
-            hp_idx = get(hp_map, key, 0)
-
-            if hp_idx == 0
-                hp_idx = length(hps) + 1
-                hp_map[key] = hp_idx
-
-                hcand = vcat(a, b) .* asign
-                push!(hps, hcand)
-            end
-
-            reg2hp[reg_id][hp_idx] = Int(asign)
-        end
+    # Collect facets (except for the bounds on θ)
+    facets, facet2reg = Vector{Float64}[], Int[]
+    for (reg_id, cr) in enumerate(CRs), i in 1:size(cr.Ath, 2)
+        a, b = view(cr.Ath, :, i), cr.bth[i]
+        nnz = count(x->abs(x) > tol, a)
+        (nnz == 0 || (nnz == 1 && abs(b-1) ≤ tol)) && continue
+        push!(facets, [a; b])
+        push!(facet2reg, reg_id)
     end
 
+    # Group the facets by comparing with the representatives that are within the window
+    key = [abs(sum(f)) for f in facets]
+    rep = collect(1:length(facets)) # representative of each facet
+    active = Int[]
+    for i in sortperm(key)
+        filter!(r -> key[i]-key[r] ≤ dim*tol, active)
+        k = findfirst(active) do r
+            f,g = facets[i],facets[r]
+            all(abs(f[l]-g[l]) ≤ tol for l in 1:dim) || all(abs(f[l]+g[l]) ≤ tol for l in 1:dim)
+        end
+        isnothing(k) ? push!(active, i) : (rep[i] = active[k])
+    end
+
+    # Number the halfplanes in order of first appearance
+    hp_ids = zeros(Int, length(facets)) # (indexed by representative)
+    hps = Vector{Float64}[]
+    reg2hp = [Dict{Int, Int}() for _ in 1:nreg]
+    for (i,f) in enumerate(facets)
+        if hp_ids[rep[i]] == 0
+            push!(hps, f .* sign(f[findfirst(x->abs(x) > tol, f)]))
+            hp_ids[rep[i]] = length(hps)
+        end
+        h = hp_ids[rep[i]]
+        reg2hp[facet2reg[i]][h] = @views dot(f[1:end-1], hps[h][1:end-1]) > 0 ? 1 : -1
+    end
     return hcat(hps...), reg2hp
 end
 
 
+# Remove halfplanes that have regions on both sides that all have the same feedback.
+# Halfplanes with regions on only one side are kept: they are normally on the boundary of the feasible set,
+# but can also be a copy of another halfplane that was not recognized as such (and are then needed).
 function separating_halfplanes(hps, reg2hp, fb_ids)
-    fbs_of_hp = [Set{Int}() for _ in 1:size(hps,2)]
-    for (i,r2h) in enumerate(reg2hp), h in keys(r2h)
+    nh = size(hps,2)
+    fbs_of_hp, signs_of_hp = [Set{Int}() for _ in 1:nh], [Set{Int}() for _ in 1:nh]
+    for (i,r2h) in enumerate(reg2hp), (h,sgn) in r2h
         push!(fbs_of_hp[h], fb_ids[i])
+        push!(signs_of_hp[h], sgn)
     end
-    keep = findall(s->length(s) ≥ 2, fbs_of_hp)
+    keep = findall(h -> length(fbs_of_hp[h]) ≥ 2 || length(signs_of_hp[h]) == 1, 1:nh)
     old2new = Dict(h => k for (k,h) in enumerate(keep))
     new_reg2hp = [Dict(old2new[h] => sgn for (h,sgn) in r2h if haskey(old2new,h)) for r2h in reg2hp]
     return hps[:,keep], new_reg2hp
@@ -452,7 +453,7 @@ would not reach the limit. This often gives much smaller trees, and the tree is 
 With `clipping=:auto` (default), clipping is used if the outputs have limits.
 """
 function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals=1e12,
-        dual=false, clipping=:auto, balancing_level=0, hp_tol = 1e-5, fb_tol=1e-5)
+        dual=false, clipping=:auto, balancing_level=0, hp_tol=1e-8, fb_tol=1e-5)
     if sol.status != :Solved
         verbose > 0 && @warn "Cannot build binary search tree. Solution status: $(sol.status)"
         return nothing

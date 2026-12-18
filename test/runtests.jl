@@ -496,6 +496,21 @@ end
     @test ids == [1,2]
 end
 
+@testset "Grouping of halfplanes" begin
+    reg(facets...) = (Ath=hcat([f[1:2] for f in facets]...), bth=[f[3] for f in facets])
+    # Copies that only differ by sign and rounding errors (also around zero) are the same halfplane
+    CRs = [reg([0.0,1.0,0.5]), reg([-1e-13,-1.0,-0.5+1e-13]), reg([1e-13,1.0-1e-13,0.5-1e-13])]
+    hps,reg2hp = ParametricDAQP.get_halfplanes(CRs)
+    @test size(hps,2) == 1
+    @test [r[1] for r in reg2hp] == [1,-1,1]
+    # Halfplanes that are close, but different, are kept apart
+    hps,reg2hp = ParametricDAQP.get_halfplanes([reg([0.6,0.8,0.512345]), reg([-0.6,-0.8,-0.512347])])
+    @test size(hps,2) == 2
+    # Bounds on the parameters are not included
+    hps,reg2hp = ParametricDAQP.get_halfplanes([reg([1.0,0.0,1.0],[0.6,0.8,0.5],[1e-13,-1.0,1.0-1e-13])])
+    @test size(hps,2) == 1
+end
+
 @testset "BST certification" begin
     # Random mpQP
     n,m,nth = 6,10,3
@@ -525,6 +540,24 @@ end
     end
     @test !isempty(bsts[true].clipping)
     @test length(bsts[true].hp_list) ≤ length(bsts[false].hp_list)
+
+    # Triple integrator: close halfplanes, and copies of halfplanes that are close to the coordinate planes
+    dt,N,nx = 0.2,10,3
+    A,B = [1 dt dt^2/2; 0 1 dt; 0 0 1], [dt^3/6; dt^2/2; dt]
+    Φ = vcat([A^k for k in 1:N]...)
+    Γ = zeros(nx*N,N)
+    for i in 1:N, j in 1:i
+        Γ[(i-1)*nx+1:i*nx,j] = A^(i-j)*B
+    end
+    H = Γ'*Γ+0.1*I(N)
+    mpQP = (H=(H+H')/2, f=zeros(N), F=Γ'*Φ, A=[I(N);-I(N);Γ;-Γ], b=[ones(2N);4*ones(2*nx*N)],
+            B=[zeros(2N,nx);-Φ;Φ], out_inds=1:1, out_lims=[-1.0 1.0])
+    Θ = (A=zeros(nx,0), b=zeros(0), lb=-3*ones(nx), ub=3*ones(nx))
+    sol,_ = ParametricDAQP.mpsolve(mpQP,Θ;opts=Dict(:verbose=>0))
+    for clipping in (false,true)
+        bst = ParametricDAQP.build_tree(sol;verbose=0,clipping)
+        @test ParametricDAQP.certify_tree(bst,sol;verbose=0).certified
+    end
 end
 
 @testset "Folding of BST" begin
