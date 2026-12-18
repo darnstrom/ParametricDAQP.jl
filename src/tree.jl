@@ -62,6 +62,17 @@ function get_halfplanes(CRs; tol=1e-5)
 end
 
 
+function separating_halfplanes(hps, reg2hp, fb_ids)
+    fbs_of_hp = [Set{Int}() for _ in 1:size(hps,2)]
+    for (i,r2h) in enumerate(reg2hp), h in keys(r2h)
+        push!(fbs_of_hp[h], fb_ids[i])
+    end
+    keep = findall(s->length(s) ≥ 2, fbs_of_hp)
+    old2new = Dict(h => k for (k,h) in enumerate(keep))
+    new_reg2hp = [Dict(old2new[h] => sgn for (h,sgn) in r2h if haskey(old2new,h)) for r2h in reg2hp]
+    return hps[:,keep], new_reg2hp
+end
+
 function merge_saturated(fbs, fb_ids, lims; tol=1e-5)
     key2id = Dict{Vector{Int},Int}()
     new_fbs, old2new = Matrix{Float64}[], zeros(Int,length(fbs))
@@ -461,6 +472,10 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
     # With clipping, feedbacks where all outputs are saturated are replaced by the exact limits, and
     # feedbacks that are saturated at the same limits are merged (they can otherwise differ slightly)
     clipping && ((fbs, fb_ids) = merge_saturated(fbs, fb_ids, lims; tol=fb_tol))
+
+    # Only halfplanes that are facets of regions with different feedbacks are needed to separate the
+    # feedbacks (a path between two regions with different feedbacks crosses such a facet)
+    hps, reg2hp = separating_halfplanes(hps, reg2hp, fb_ids)
 
     nfbs,Nr = length(fbs),length(CRs)
     # With clipping, regions where all outputs are saturated do not need to be separated from regions
