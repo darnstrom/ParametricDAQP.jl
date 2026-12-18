@@ -167,7 +167,7 @@ function classify_regions(CRs,hps, reg2hp, wss; reg_ids = nothing, hp_ids = noth
         boxes = nothing, witnesses = nothing, collect_witnesses = false,
         min_parallel_work = 5000)
     wss isa AbstractVector || (wss = [wss])
-    eps_gap=1e-6+1e-12
+    eps_gap=1e-8+1e-12
     reg_ids = isnothing(reg_ids) ?  (1:length(CRs)) : findall(reg_ids)
     isnothing(hp_ids) && (hp_ids = 1:size(hps,2))
     nth, nh = size(hps,1)-1, length(hp_ids)
@@ -373,7 +373,7 @@ function setup_daqp_workspace(n_theta, nc_max = 250)
     DAQPBase.init_c_workspace_ldp(p,A,b,bl,sense;max_radius=n_theta/2)
     d_work = unsafe_load(Ptr{DAQPBase.Workspace}(p));
     unsafe_store!(Ptr{Cdouble}(d_work.settings+fieldoffset(DAQPBase.DAQPSettings,14)),1e-9); # sing_tol
-    # Should be much smaller than the gap (1e-6) used in the classification of regions
+    # Should be much smaller than the gap (1e-8) used in the classification of regions
     unsafe_store!(Ptr{Cdouble}(d_work.settings+fieldoffset(DAQPBase.DAQPSettings,1)),1e-9); # primal_tol
     return (p=p,A=A,b=b,bl=bl,sense=sense)
 end
@@ -453,9 +453,13 @@ a leaf as soon as one feedback gives the solution in all of its regions after cl
 that are saturated at a limit only have to be separated from other regions if the clipped feedback
 would not reach the limit. This often gives much smaller trees, and the tree is still exact.
 With `clipping=:auto` (default), clipping is used if the outputs have limits.
+
+With `certify=true` (default), the error of the tree is certified with [`certify_tree`](@ref), and a
+warning is given if the tree does not give the solution in `sol`.
 """
 function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals=1e12,
-        dual=false, clipping=:auto, balancing_level=0, hp_tol=1e-8, fb_tol=1e-5)
+        dual=false, clipping=:auto, balancing_level=0, hp_tol=1e-8, fb_tol=1e-5,
+        certify=true)
     if sol.status != :Solved
         verbose > 0 && @warn "Cannot build binary search tree. Solution status: $(sol.status)"
         return nothing
@@ -695,7 +699,12 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
     foreach(w->DAQPBase.free_c_workspace(w.p), ws)
 
     zlims = clipping ? sol.problem.out_lims : zeros(0,2)
-    return BinarySearchTree(hps,fbs,hp_list,children,depth, fbs_dual, zlims)
+    bst = BinarySearchTree(hps,fbs,hp_list,children,depth, fbs_dual, zlims)
+    if certify
+        cert = certify_tree(bst, sol; verbose=0)
+        cert.certified || @warn "The binary search tree does not give the correct solution everywhere" cert.max_error cert.worst
+    end
+    return bst
 end
 
 function evaluate(bst::BinarySearchTree,θ)

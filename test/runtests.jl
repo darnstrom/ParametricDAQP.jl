@@ -558,6 +558,10 @@ end
         bst = ParametricDAQP.build_tree(sol;verbose=0,clipping)
         @test ParametricDAQP.certify_tree(bst,sol;verbose=0).certified
     end
+
+    # build_tree warns if the tree is not certified (here: an impossible feedback tolerance)
+    @test_logs (:warn,r"does not give the correct solution") match_mode=:any ParametricDAQP.build_tree(sol;verbose=0,clipping=false,fb_tol=0.3)
+    @test_logs ParametricDAQP.build_tree(sol;verbose=0,clipping=false)
 end
 
 @testset "Folding of BST" begin
