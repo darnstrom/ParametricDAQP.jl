@@ -508,10 +508,12 @@ end
     mpQP = (H=Γ'Γ+0.1I, f=zeros(N), F=Γ'Φ, A=[G;-G], b=[bb;bb], B=[-E;E], out_inds=[1])
     Θ = (lb=[-5.0,-2.0], ub=[5.0,2.0])
     sol,info = ParametricDAQP.mpsolve(mpQP,Θ;opts=Dict(:verbose=>0))
-    for clipping in (false,:auto)
-        bst = ParametricDAQP.build_tree(sol;verbose=0,clipping)
+    bsts = Dict(clipping => ParametricDAQP.build_tree(sol;verbose=0,clipping) for clipping in (false,true))
+    for bst in values(bsts)
         @test ParametricDAQP.certify_tree(bst,sol;verbose=0).certified
     end
+    @test !isempty(bsts[true].clipping)
+    @test length(bsts[true].hp_list) ≤ length(bsts[false].hp_list)
 end
 
 @testset "Folding of BST" begin

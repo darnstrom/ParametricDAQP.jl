@@ -62,6 +62,25 @@ function get_halfplanes(CRs; tol=1e-5)
 end
 
 
+function merge_saturated(fbs, fb_ids, lims; tol=1e-5)
+    key2id = Dict{Vector{Int},Int}()
+    new_fbs, old2new = Matrix{Float64}[], zeros(Int,length(fbs))
+    for (k,f) in enumerate(fbs)
+        if is_saturated(f, lims; tol)
+            key = [abs(f[end,j]-lims[j,2]) ≤ tol ? 1 : -1 for j in 1:size(f,2)]
+            old2new[k] = get!(key2id, key) do
+                fsat = zeros(size(f)); fsat[end,:] = [key[j] == 1 ? lims[j,2] : lims[j,1] for j in 1:size(f,2)]
+                push!(new_fbs, fsat)
+                length(new_fbs)
+            end
+        else
+            push!(new_fbs, f)
+            old2new[k] = length(new_fbs)
+        end
+    end
+    return new_fbs, old2new[fb_ids]
+end
+
 function get_feedbacks(CRs; tol=1e-5)
     isempty(CRs) && return nothing
 
@@ -277,10 +296,17 @@ function reduce_candidates(criteria,splits,ids)
 end
 
 function get_split(CRs,hps,reg2hp,reg_ids,pregs,nregs,branches,criterions,ws,hp_ids_bit;balancing_level=0,boxes=nothing,
-        witnesses=nothing)
+        witnesses=nothing, facet_regs=reg_ids, forced=0)
     no_wits = (Dict{Int,Vector{Float64}}(), Dict{Int,Vector{Float64}}())
+    if forced > 0 # Split with a given halfplane
+        nr,pr,wits = classify_regions(CRs,hps,reg2hp,ws;reg_ids,hp_ids=[forced],branches,verbose=0,
+                                      boxes, witnesses, collect_witnesses=true)
+        wneg = Dict(i => wits.wn[:,1,wits.pos[i]] for i in findall(nr[1]) if !isnan(wits.wn[1,1,wits.pos[i]]))
+        wpos = Dict(i => wits.wp[:,1,wits.pos[i]] for i in findall(pr[1]) if !isnan(wits.wp[1,1,wits.pos[i]]))
+        return forced, (nr[1],pr[1]), (wneg,wpos)
+    end
     fill!(hp_ids_bit,false)
-    for i in findall(reg_ids)
+    for i in findall(facet_regs) # (candidate halfplanes are the facets of these regions)
         for hp in reg2hp[i]
             hp_ids_bit[first(hp)] = true
         end
@@ -401,34 +427,27 @@ end
 
 Build a binary search tree for the explicit solution `sol`.
 
-With `clipping=true`, regions where all outputs are saturated at their limits are removed before the
-tree is built, and the outputs of the tree are clipped to the limits online. This often gives much
-smaller trees, but it is not exact for every problem. With `clipping=:auto` (default), a clipped tree
-is built if the outputs have limits, and it is kept only if `certify_tree` certifies it (worst-case
-error ≤ `clip_tol`); otherwise a tree without clipping is built.
+With `clipping=true`, the outputs of the tree are clipped to their limits online. A node then becomes
+a leaf as soon as one feedback gives the solution in all of its regions after clipping, i.e., regions
+that are saturated at a limit only have to be separated from other regions if the clipped feedback
+would not reach the limit. This often gives much smaller trees, and the tree is still exact.
+With `clipping=:auto` (default), clipping is used if the outputs have limits.
 """
 function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals=1e12,
-        dual=false, clipping=:auto, balancing_level=0, hp_tol = 1e-5, fb_tol=1e-5, clip_tol=1e-5)
+        dual=false, clipping=:auto, balancing_level=0, hp_tol = 1e-5, fb_tol=1e-5)
     if sol.status != :Solved
         verbose > 0 && @warn "Cannot build binary search tree. Solution status: $(sol.status)"
         return nothing
     end
     if clipping == :auto
         lims = sol.problem.out_lims
-        has_lims = !isempty(lims) && size(lims,1) == size(sol.CRs[1].z,2) && any(abs.(lims) .< 1e29)
-        if !dual && has_lims
-            bst = build_tree(sol; daqp_settings, verbose, max_reals, dual, clipping=true,
-                             balancing_level, hp_tol, fb_tol)
-            isnothing(bst) && return nothing
-            cert = certify_tree(bst, sol; tol=clip_tol, verbose=0)
-            cert.certified && return bst
-            verbose > 0 && @info "Clipping is not exact for this problem (max error $(cert.max_error)), building tree without clipping"
-        end
-        clipping = false
+        clipping = !dual && !isempty(sol.CRs) && !isempty(lims) &&
+            size(lims,1) == size(sol.CRs[1].z,2) && any(abs.(lims) .< 1e29)
     end
     verbose > 0 && @info "Building binary search tree"
 
-    CRs = clipping ? get_unsaturated(sol.CRs; out_lims=sol.problem.out_lims) : sol.CRs
+    CRs = sol.CRs
+    lims = clipping ? sol.problem.out_lims : zeros(0,2)
 
     if(length(CRs) == 1) # Single region => can directly return
         zlims = clipping ? sol.problem.out_lims : zeros(0,2)
@@ -439,7 +458,23 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
     hps,reg2hp = get_halfplanes(CRs;tol=hp_tol)
     fbs, fb_ids = get_feedbacks(CRs;tol=fb_tol)
 
+    # With clipping, feedbacks where all outputs are saturated are replaced by the exact limits, and
+    # feedbacks that are saturated at the same limits are merged (they can otherwise differ slightly)
+    clipping && ((fbs, fb_ids) = merge_saturated(fbs, fb_ids, lims; tol=fb_tol))
+
     nfbs,Nr = length(fbs),length(CRs)
+    # With clipping, regions where all outputs are saturated do not need to be separated from regions
+    # with other feedbacks, as long as the clipped feedback of the leaf gives the saturated value
+    saturated_fb = clipping ? [is_saturated(f,lims) for f in fbs] : falses(nfbs)
+    prim_ids = [saturated_fb[fb_ids[i]] ? 0 : fb_ids[i] for i in 1:Nr]
+    unsat_regs = BitVector(prim_ids .> 0)
+    # With clipping, only the facets of unsaturated regions are used for splitting as long as there
+    # are several unsaturated feedbacks in a node (saturated regions are then rarely the reason to split)
+    function facet_regions(reg_ids)
+        clipping || return reg_ids
+        length(unique(prim_ids[reg_ids .& unsat_regs])) ≥ 2 || return reg_ids
+        return reg_ids .& unsat_regs
+    end
     # Approximate number of real numbers
     n_reals = length(hps) + nfbs*length(fbs[1])
     dual && (n_reals += Nr*(sol.problem.n_theta+1)*length(sol.problem.norm_factors))
@@ -466,7 +501,7 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
     function count_unique_ids(bits, fb_ids, seen_buffer)
         fill!(seen_buffer, false)
         @inbounds for i in findall(bits)
-            seen_buffer[fb_ids[i]] = true
+            fb_ids[i] > 0 && (seen_buffer[fb_ids[i]] = true)
         end
         return sum(seen_buffer)
     end
@@ -474,7 +509,11 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
     # Buffers and criteria for each thread (nodes are split in parallel)
     function get_criterions()
         seen_buffer = [false for _ in 1:length(fbs)]
-        main_criterion = (Nr == nfbs) ? s->max(sum.(s)...) : s->get_extream_fbs(s,fb_ids,seen_buffer,max)
+        main_criterion = (Nr == nfbs && !clipping) ? s->max(sum.(s)...) : s->get_extream_fbs(s,prim_ids,seen_buffer,max)
+        clipping && return [main_criterion,
+                            s->get_extream_fbs(s,fb_ids,seen_buffer,max),
+                            s->sum(s[1] .& s[2]),
+                            s->max(sum.(s)...)]
         return dual ? [x->max(sum.(x)...)] :  [main_criterion,
                                                s->sum(s[1] .& s[2]),
                                                s->max(sum.(s)...),
@@ -485,26 +524,79 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
     hp_ids_bit_t = [falses(size(hps,2)) for _ in 1:nt]
 
     get_fbid = s->Set{Int}(fb_ids[s])
+    Nhp0 = size(hps,2) # (halfplanes after this are cuts for clipping)
+
+    # Feedback that is compatible with all regions in a cell (with clipping), or 0 if there is none.
+    # Region i is compatible with feedback F if, for each output, its law equals that of F or it is
+    # saturated at a limit that the output of F reaches in the intersection of the cell and region i.
+    # If there is a single unsaturated feedback F and it is only incompatible since its output k does
+    # not reach the limit of a saturated region, the halfplane "output k of F at the limit" is also
+    # returned: it separates the part of the region where clipping F is exact.
+    function compatible_feedback(regs, cell)
+        ids = findall(regs)
+        cands = unique(fb_ids[ids])
+        (!clipping || length(cands) > 4) && return 0, nothing
+        single_unsat = length(unique(filter(>(0),prim_ids[ids]))) == 1
+        cut = nothing
+        nth = size(hps,1)-1
+        Acell = reduce(hcat,[sgn*hps[1:nth,h] for (h,sgn) in cell]; init=zeros(nth,0))
+        bcell = Float64[sgn*hps[end,h] for (h,sgn) in cell]
+        function lp_min(c,i) # min c'θ over cell ∩ region i
+            A = Matrix([Acell CRs[i].Ath]'); bu = [bcell; CRs[i].bth]
+            x,_,exitflag,_ = DAQPBase.linprog(c,A,bu,fill(-1e30,length(bu)),zeros(Cint,length(bu)))
+            return exitflag == 1 ? dot(c,x) : Inf
+        end
+        for fid in sort(cands, by = f->-count(==(f),fb_ids[ids]))
+            F = fbs[fid]
+            ok = all(ids) do i
+                fb_ids[i] == fid && return true
+                G = CRs[i].z
+                all(1:size(G,2)) do k
+                    norm(F[:,k]-G[:,k],Inf) ≤ fb_tol && return true
+                    norm(G[1:end-1,k],Inf) ≤ fb_tol || return false
+                    size(lims,1) == size(G,2) || return false
+                    if abs(G[end,k]-lims[k,2]) ≤ fb_tol # upper limit
+                        lp_min(F[1:end-1,k],i) + F[end,k] ≥ lims[k,2] - 1e-8 && return true
+                        # cut: F_k'θ ≥ upper  <=>  -F_k'θ ≤ F_end - upper
+                        isnothing(cut) && (cut = [-F[1:end-1,k]; F[end,k]-lims[k,2]])
+                        return false
+                    elseif abs(G[end,k]-lims[k,1]) ≤ fb_tol # lower limit
+                        -lp_min(-F[1:end-1,k],i) + F[end,k] ≤ lims[k,1] + 1e-8 && return true
+                        # cut: F_k'θ ≤ lower
+                        isnothing(cut) && (cut = [F[1:end-1,k]; lims[k,1]-F[end,k]])
+                        return false
+                    end
+                    return false
+                end
+            end
+            ok && return fid, nothing
+            single_unsat && !saturated_fb[fid] && return 0, cut # (cut for the unsaturated feedback)
+            cut = nothing
+        end
+        return 0, nothing
+    end
     # Start exploration
     hp_list, jump_list = Int[0],Int[0]
     depth = 0
-    U = [(trues(length(CRs)),[],1,Dict{Int,Vector{Float64}}())]
+    U = [(trues(length(CRs)),[],1,Dict{Int,Vector{Float64}}(),0)]
     while !isempty(U)
         # Split a batch of nodes in parallel (DFS order, since the final layout is determined in fold_tree)
         batch = [pop!(U) for _ in 1:min(length(U), 4nt)]
         splits = Vector{Any}(undef,length(batch))
         if length(batch) == 1 || nt == 1 # (the classification of a single node is parallelized instead)
-            for (b,(reg_ids, branches, _, witnesses)) in enumerate(batch)
+            for (b,(reg_ids, branches, _, witnesses, forced)) in enumerate(batch)
                 splits[b] = get_split(CRs,hps,reg2hp,reg_ids,pregs,nregs,branches,criterions_t[1],ws,
-                                      hp_ids_bit_t[1]; balancing_level, boxes, witnesses)
+                                      hp_ids_bit_t[1]; balancing_level, boxes, witnesses,
+                                      facet_regs=facet_regions(reg_ids), forced)
             end
         else
             pool = Channel{Int}(nt); foreach(k->put!(pool,k), 1:nt)
             Threads.@threads :dynamic for b in eachindex(batch)
                 k = take!(pool)
-                reg_ids, branches, _, witnesses = batch[b]
+                reg_ids, branches, _, witnesses, forced = batch[b]
                 splits[b] = get_split(CRs,hps,reg2hp,reg_ids,pregs,nregs,branches,criterions_t[k],ws[k],
-                                      hp_ids_bit_t[k]; balancing_level, boxes, witnesses)
+                                      hp_ids_bit_t[k]; balancing_level, boxes, witnesses,
+                                      facet_regs=facet_regions(reg_ids), forced)
                 put!(pool,k)
             end
         end
@@ -538,11 +630,24 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
                     # Try to pick region that "disappeared", otherwise pick first region in parent
                     reg_id  = isempty(fb_cands) ? findfirst(reg_ids) : findfirst(reg_ids .* .!new_regs_comp)
                     hp_list[next] = fb_ids[reg_id]
-                elseif length(fb_cands) > 1
-                    push!(U,(new_regs,branches ∪ [(hp_id,hp_sign)], next, wits))
-                else
+                elseif length(fb_cands) == 1
                     jump_list[next] = 0 # pointing at root node -> leaf
                     hp_list[next] = first(fb_cands)
+                else
+                    new_branches = branches ∪ [(hp_id,hp_sign)]
+                    fid, cut = compatible_feedback(new_regs,new_branches)
+                    if fid > 0
+                        jump_list[next] = 0 # pointing at root node -> leaf
+                        hp_list[next] = fid
+                        continue
+                    end
+                    forced = 0
+                    if !isnothing(cut) && !any(b->first(b) > Nhp0, new_branches) # (one cut per path)
+                        cut ./= norm(cut[1:end-1])
+                        hps = [hps cut]; forced = size(hps,2)
+                        foreach(bits->push!(bits,false), hp_ids_bit_t)
+                    end
+                    push!(U,(new_regs, new_branches, next, wits, forced))
                 end
             end
         end
