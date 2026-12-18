@@ -24,6 +24,7 @@ struct TreeCertData
     regA::Vector{Matrix{Float64}}
     regb::Vector{Vector{Float64}}
     eps::Float64
+    tol::Float64
 end
 
 # Does region r have points with a'θ ≤ b in the cell? (everything shrunk by eps)
@@ -32,16 +33,21 @@ function cell_intersects(data::TreeCertData, ws, pathA, pathb, r, a, b)
     ws.A[:,1] .= a; ws.b[1] = b - data.eps
     ws.A[:,2:1+mp] .= pathA; ws.b[2:1+mp] .= pathb .- data.eps
     ws.A[:,2+mp:1+mp+mr] .= data.regA[r]; ws.b[2+mp:1+mp+mr] .= data.regb[r] .- data.eps
-    return isfeasible(ws.p, 1+mp+mr, 0)
+    return is_nonempty(ws, 1+mp+mr)
 end
 
 # min c'θ over the intersection of the cell and region r, and a minimizer
 function cell_min(data::TreeCertData, c, pathA, pathb, r)
-    A = Matrix([pathA data.regA[r]]')
-    bu = [pathb; data.regb[r]]
-    x,_,exitflag,_ = DAQPBase.linprog(c, A, bu, fill(-1e30,length(bu)), zeros(Cint,length(bu)))
+    x,exitflag = solve_lp(c, [pathA data.regA[r]], [pathb; data.regb[r]])
     exitflag == 1 || return Inf, zeros(length(c)) # (empty intersection)
     return dot(c,x), x[1:length(c)]
+end
+
+# Center and radius of the largest ball in the intersection of the cell and region r
+function cell_ball(data::TreeCertData, pathA, pathb, r)
+    A, nth = [pathA data.regA[r]], size(pathA,1)
+    x,exitflag = solve_lp([zeros(nth);-1.0], [[A; ones(1,size(A,2))] [zeros(nth);1.0]], [pathb; data.regb[r]; 1.0])
+    return exitflag == 1 ? (x[1:nth], x[end]) : (fill(NaN,nth), -Inf)
 end
 
 # The two children of an internal node
@@ -79,6 +85,8 @@ function leaf_error(data::TreeCertData, (id, pathA, pathb, regs))
         end
         isinf(err) && (err = 0.0) # empty intersection
         if err > max_error
+            # cell_intersects can be inconclusive => make sure that errors are not from ignored slivers
+            err > data.tol && last(cell_ball(data,pathA,pathb,r)) < data.eps && continue
             max_error, worst = err, (leaf=fid, region=r, output=k, θ=θ, pathA=pathA, pathb=pathb)
         end
     end
@@ -137,7 +145,7 @@ function certify_tree(bst::BinarySearchTree, sol::Solution; eps=1e-8, tol=1e-6, 
     nc_max = bst.depth + maximum(length(b) for b in regb) + 2
     N = length(bst.hp_list)
 
-    data = TreeCertData(bst, CRs, hps, fbs, lims, regA, regb, eps)
+    data = TreeCertData(bst, CRs, hps, fbs, lims, regA, regb, eps, tol)
 
     nt = Threads.nthreads()
     wss = [setup_daqp_workspace(nth, nc_max) for _ in 1:nt]
@@ -159,10 +167,7 @@ function certify_tree(bst::BinarySearchTree, sol::Solution; eps=1e-8, tol=1e-6, 
 
     if !isnothing(worst)
         # Chebyshev ball of the intersection of the leaf cell and the region with the largest error
-        A = [worst.pathA regA[worst.region]]; b = [worst.pathb; regb[worst.region]]
-        Ac = [A' ones(size(A,2)); zeros(1,nth) 1.0]
-        x,_,exitflag,_ = DAQPBase.linprog([zeros(nth);-1.0],Ac,[b;1.0],fill(-1e30,length(b)+1),zeros(Cint,length(b)+1))
-        center, radius = exitflag == 1 ? (x[1:nth], x[end]) : (fill(NaN,nth), NaN)
+        center, radius = cell_ball(data, worst.pathA, worst.pathb, worst.region)
         worst = (leaf=worst.leaf, region=worst.region, output=worst.output,
                  θ=denormalize(worst.θ,sol.scaling,sol.translation),
                  center=denormalize(center,sol.scaling,sol.translation), radius=radius)

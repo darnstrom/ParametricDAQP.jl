@@ -277,7 +277,7 @@ function classify_region!(nmat,pmat,i,ws,CRs,hps,reg2hp,hp_ids,nbr,branches,boxe
         if neg_possible
             @views ws.A[:,1] .= .-a
             ws.b[1] = -b-eps_gap
-            if !isnothing(neg_pt) || isfeasible(ws.p, m, 0)
+            if !isnothing(neg_pt) || is_nonempty(ws, m)
                 nmat[j,k] = true
                 isnothing(wn) || (wn[:,j,k] .= isnothing(neg_pt) ? daqp_point(ws.p,nth) : neg_pt)
             end
@@ -286,7 +286,7 @@ function classify_region!(nmat,pmat,i,ws,CRs,hps,reg2hp,hp_ids,nbr,branches,boxe
         if pos_possible
             @views ws.A[:,1] .= a
             ws.b[1] = b-eps_gap
-            if !isnothing(pos_pt) || isfeasible(ws.p, m, 0)
+            if !isnothing(pos_pt) || is_nonempty(ws, m)
                 pmat[j,k] = true
                 isnothing(wp) || (wp[:,j,k] .= isnothing(pos_pt) ? daqp_point(ws.p,nth) : pos_pt)
             end
@@ -363,6 +363,64 @@ function get_split(CRs,hps,reg2hp,reg_ids,pregs,nregs,branches,criterions,ws,hp_
     return hp_ids[1], splits[1], no_wits
 end
 
+# min c'θ subject to A'θ ≤ b. Uses a tighter tolerance than DAQPBase.linprog, since the feasible set can be thin
+function solve_lp(c, A, b)
+    m = length(b)
+    d = DAQPBase.Model()
+    DAQPBase.settings(d, Dict(:primal_tol=>1e-9))
+    exitflag,_ = DAQPBase.setup(d, zeros(0,0), c, Matrix(A'), b, fill(-1e30,m), zeros(Cint,m))
+    exitflag < 0 && return zeros(0), exitflag
+    x,_,exitflag,_ = DAQPBase.solve(d)
+    return x, exitflag
+end
+
+function set_sing_tol(p,tol)
+    d_work = unsafe_load(Ptr{DAQPBase.Workspace}(p))
+    unsafe_store!(Ptr{Cdouble}(d_work.settings+fieldoffset(DAQPBase.DAQPSettings,14)),tol)
+end
+
+# Is {θ : a_k'θ ≤ b_k, k = 1,...,m} nonempty for the first m constraints in the workspace ws?
+# For thin sets, DAQP can incorrectly report that the set is empty. Therefore, it is only seen as empty if
+# this is proven by the multipliers (Farkas' lemma), after trying different tolerances. If no solve is
+# conclusive, the set is seen as nonempty: this can give superfluous nodes, but not incorrect trees.
+function is_nonempty(ws, m)
+    nonempty, conclusive = false, false
+    for (k,sing_tol) in enumerate((1e-15,1e-9,1e-12,1e-16))
+        k > 1 && set_sing_tol(ws.p,sing_tol)
+        unsafe_store!(Ptr{Cint}(ws.p+fieldoffset(DAQPBase.Workspace,3)),m)
+        unsafe_store!(Ptr{Cint}(ws.p+fieldoffset(DAQPBase.Workspace,4)),0)
+        exitflag = ccall((:daqp_ldp,DAQPBase.libdaqp), Int32, (Ptr{Cvoid},), ws.p)
+        nonempty = exitflag == 1
+        conclusive = nonempty || (exitflag == -1 && is_infeasibility_proven(ws))
+        DAQPBase.reset(ws.p) # Clean workspace for the next solve
+        if conclusive
+            k > 1 && set_sing_tol(ws.p,1e-15)
+            return nonempty
+        end
+    end
+    set_sing_tol(ws.p,1e-15)
+    return true
+end
+
+# With λ ≥ 0, all points in the set satisfy 0 ≤ b'λ - θ'(Aλ) ≤ b'λ + ‖θ‖‖Aλ‖, where ‖θ‖ ≤ √n_θ since θ ∈ [-1,1]
+# => the set is empty if the right-hand side is negative
+function is_infeasibility_proven(ws)
+    d_work = unsafe_load(Ptr{DAQPBase.Workspace}(ws.p))
+    nth, bλ, Aλ2 = size(ws.A,1), 0.0, 0.0
+    for k in 1:d_work.n_active
+        λ = max(unsafe_load(d_work.lam_star,k),0.0) # (can be slightly negative due to rounding)
+        bλ += λ*ws.b[unsafe_load(d_work.WS,k)+1]
+    end
+    for i in 1:nth
+        v = 0.0
+        for k in 1:d_work.n_active
+            v += max(unsafe_load(d_work.lam_star,k),0.0)*ws.A[i,unsafe_load(d_work.WS,k)+1]
+        end
+        Aλ2 += v^2
+    end
+    return bλ + sqrt(nth*Aλ2) < 0
+end
+
 function setup_daqp_workspace(n_theta, nc_max = 250)
     p=DAQPBase.setup_c_workspace(n_theta);
     A = Array{Float64}(undef,n_theta,nc_max);
@@ -372,8 +430,7 @@ function setup_daqp_workspace(n_theta, nc_max = 250)
 
     DAQPBase.init_c_workspace_ldp(p,A,b,bl,sense;max_radius=n_theta/2)
     d_work = unsafe_load(Ptr{DAQPBase.Workspace}(p));
-    # A too large sing_tol can make thin, but nonempty, intersections of regions be reported as empty
-    unsafe_store!(Ptr{Cdouble}(d_work.settings+fieldoffset(DAQPBase.DAQPSettings,14)),1e-15); # sing_tol
+    set_sing_tol(p,1e-15)
     # Should be much smaller than the gap (1e-8) used in the classification of regions
     unsafe_store!(Ptr{Cdouble}(d_work.settings+fieldoffset(DAQPBase.DAQPSettings,1)),1e-9); # primal_tol
     return (p=p,A=A,b=b,bl=bl,sense=sense)
@@ -579,8 +636,7 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
         Acell = reduce(hcat,[sgn*hps[1:nth,h] for (h,sgn) in cell]; init=zeros(nth,0))
         bcell = Float64[sgn*hps[end,h] for (h,sgn) in cell]
         function lp_min(c,i) # min c'θ over cell ∩ region i
-            A = Matrix([Acell CRs[i].Ath]'); bu = [bcell; CRs[i].bth]
-            x,_,exitflag,_ = DAQPBase.linprog(c,A,bu,fill(-1e30,length(bu)),zeros(Cint,length(bu)))
+            x,exitflag = solve_lp(c, [Acell CRs[i].Ath], [bcell; CRs[i].bth])
             return exitflag == 1 ? dot(c,x) : Inf
         end
         # Returns (is output k compatible?, cut)

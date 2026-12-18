@@ -511,6 +511,22 @@ end
     @test size(hps,2) == 1
 end
 
+@testset "Thin sets" begin
+    # {θ : |a'θ - b| ≤ w} for nearly parallel constraints is nonempty iff w ≥ 0
+    ws = ParametricDAQP.setup_daqp_workspace(4,50)
+    all_correct = true
+    for k in 1:500, w in (1e-7,1e-6,-1e-7,-1e-6)
+        a = normalize(randn(4)); θ = rand(4).-0.5
+        R = randn(4,5); R ./= norm.(eachcol(R))'
+        ws.A[:,1] = a;  ws.b[1] = a'*θ+w
+        ws.A[:,2] = -a; ws.b[2] = -a'*θ+w
+        ws.A[:,3:7] = R; ws.b[3:7] = R'*θ .+ 0.1
+        all_correct &= ParametricDAQP.is_nonempty(ws,7) == (w > 0)
+    end
+    @test all_correct
+    ParametricDAQP.DAQPBase.free_c_workspace(ws.p)
+end
+
 @testset "BST certification" begin
     # Random mpQP
     n,m,nth = 6,10,3
