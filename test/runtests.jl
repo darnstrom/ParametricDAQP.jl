@@ -485,6 +485,35 @@ end
     end
 end
 
+@testset "BST certification" begin
+    # Random mpQP
+    n,m,nth = 6,10,3
+    mpQP,Θ = generate_mpQP(n,m,nth)
+    sol,info = ParametricDAQP.mpsolve(mpQP,Θ;opts=Dict(:verbose=>0))
+    bst = ParametricDAQP.build_tree(sol;verbose=0)
+    cert = ParametricDAQP.certify_tree(bst,sol;verbose=0)
+    @test cert.certified
+    # A tree with swapped feedbacks should not be certified
+    fbs = copy(bst.feedbacks); fbs[1],fbs[2] = fbs[2],fbs[1]
+    bad = ParametricDAQP.BinarySearchTree(bst.halfplanes,fbs,bst.hp_list,bst.children,bst.depth,bst.duals,bst.clipping)
+    @test !ParametricDAQP.certify_tree(bad,sol;verbose=0).certified
+
+    # Condensed MPC (double integrator) with input and state constraints
+    A = [1.0 1; 0 1]; B = [0.5; 1.0;;]; N = 5
+    Φ = reduce(vcat,[A^k for k in 1:N]); Γ = zeros(2N,N)
+    for k in 1:N, j in 1:k
+        Γ[2k-1:2k,j] = A^(k-j)*B
+    end
+    G = [I(N); Γ]; E = [zeros(N,2); Φ]; bb = [ones(N); repeat([5.0,2.0],N)]
+    mpQP = (H=Γ'Γ+0.1I, f=zeros(N), F=Γ'Φ, A=[G;-G], b=[bb;bb], B=[-E;E], out_inds=[1])
+    Θ = (lb=[-5.0,-2.0], ub=[5.0,2.0])
+    sol,info = ParametricDAQP.mpsolve(mpQP,Θ;opts=Dict(:verbose=>0))
+    for clipping in (false,:auto)
+        bst = ParametricDAQP.build_tree(sol;verbose=0,clipping)
+        @test ParametricDAQP.certify_tree(bst,sol;verbose=0).certified
+    end
+end
+
 @testset "Folding of BST" begin
     # The subtree A = (hp 2 -> feedbacks 1/2) appears under the root and under node (hp 3), and should be shared:
     #   root (hp 1) -> A, (hp 3 -> A, feedback 3)

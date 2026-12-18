@@ -119,13 +119,14 @@ end
 #   nregs[j][i]: region i has points with a'θ ≥ b + eps_gap
 #   pregs[j][i]: region i has points with a'θ ≤ b - eps_gap
 # Each case is decided by an LP, unless it can be decided beforehand by
-#   - the bounding box of the region (infeasible),
-#   - the global classification nregs0/pregs0 when branches are given (infeasible, since the
-#     region intersected with the branches is a subset of the region),
-#   - the Chebyshev center or the point stored in the region (feasible).
+#   - the bounding box of the region (infeasible, with a margin since the box is computed by LPs),
+#   - the Chebyshev center of the region, the point stored in the region, or a point found by an
+#     LP for the parent node (feasible).
+# (Infeasibility is otherwise only concluded by an LP for the case at hand: reusing infeasibility
+# from the classification of the full regions inside branches propagates LP inaccuracies.)
 # The regions are classified in parallel, with one workspace in wss per thread.
 function classify_regions(CRs,hps, reg2hp, wss; reg_ids = nothing, hp_ids = nothing, branches = nothing, verbose=1,
-        boxes = nothing, nregs0 = nothing, pregs0 = nothing, witnesses = nothing, collect_witnesses = false,
+        boxes = nothing, witnesses = nothing, collect_witnesses = false,
         min_parallel_work = 5000)
     wss isa AbstractVector || (wss = [wss])
     eps_gap=1e-6+1e-12
@@ -152,7 +153,7 @@ function classify_regions(CRs,hps, reg2hp, wss; reg_ids = nothing, hp_ids = noth
     prog = Progress(length(reg_ids); enabled = (verbose >= 2), desc="Presplitting")
     if nw == 1
         for i in reg_ids
-            classify_region!(nmat,pmat,i,wss[1],CRs,hps,reg2hp,hp_ids,nbr,branches,boxes,nregs0,pregs0,eps_gap,
+            classify_region!(nmat,pmat,i,wss[1],CRs,hps,reg2hp,hp_ids,nbr,branches,boxes,eps_gap,
                              witnesses,wn,wp,pos[i])
             next!(prog)
         end
@@ -162,7 +163,7 @@ function classify_regions(CRs,hps, reg2hp, wss; reg_ids = nothing, hp_ids = noth
         Threads.@threads :dynamic for chunk in chunks
             k = take!(pool)
             for i in chunk
-                classify_region!(nmat,pmat,i,wss[k],CRs,hps,reg2hp,hp_ids,nbr,branches,boxes,nregs0,pregs0,eps_gap,
+                classify_region!(nmat,pmat,i,wss[k],CRs,hps,reg2hp,hp_ids,nbr,branches,boxes,eps_gap,
                                  witnesses,wn,wp,pos[i])
                 next!(prog)
             end
@@ -179,9 +180,9 @@ function classify_regions(CRs,hps, reg2hp, wss; reg_ids = nothing, hp_ids = noth
     return nregs, pregs, (wn=wn, wp=wp, pos=pos)
 end
 
-function classify_region!(nmat,pmat,i,ws,CRs,hps,reg2hp,hp_ids,nbr,branches,boxes,nregs0,pregs0,eps_gap,
+function classify_region!(nmat,pmat,i,ws,CRs,hps,reg2hp,hp_ids,nbr,branches,boxes,eps_gap,
                           witnesses=nothing,wn=nothing,wp=nothing,k=0)
-    box_tol = 1e-9
+    box_tol = 1e-6
     nth = size(hps,1)-1
     mi = length(CRs[i].bth)
     ws.A[:,1+nbr+1:1+nbr+mi] = CRs[i].Ath
@@ -221,10 +222,6 @@ function classify_region!(nmat,pmat,i,ws,CRs,hps,reg2hp,hp_ids,nbr,branches,boxe
             end
             amax < b + eps_gap - box_tol && (neg_possible = false)
             amin > b - eps_gap + box_tol && (pos_possible = false)
-        end
-        if !isnothing(branches) && !isnothing(nregs0)
-            nregs0[hj][i] || (neg_possible = false)
-            pregs0[hj][i] || (pos_possible = false)
         end
 
         # Cases that are feasible
@@ -304,7 +301,7 @@ function get_split(CRs,hps,reg2hp,reg_ids,pregs,nregs,branches,criterions,ws,hp_
     end
     if length(branches) > 0 && min_val > 1# Compute the actual split
         nr,pr,wits = classify_regions(CRs,hps,reg2hp,ws;reg_ids,hp_ids,branches,verbose=0,
-                                      boxes, nregs0=nregs, pregs0=pregs, witnesses, collect_witnesses=true)
+                                      boxes, witnesses, collect_witnesses=true)
         splits = tuple.(nr,pr)
         cls_hp_ids = hp_ids
         for c in criterions
@@ -399,15 +396,39 @@ function get_duals(CRs,sol)
     return [denormalize(f,sol.scaling,sol.translation) for f in fbs_dual]
 end
 
+"""
+    bst = build_tree(sol; clipping=:auto, verbose=1, ...)
+
+Build a binary search tree for the explicit solution `sol`.
+
+With `clipping=true`, regions where all outputs are saturated at their limits are removed before the
+tree is built, and the outputs of the tree are clipped to the limits online. This often gives much
+smaller trees, but it is not exact for every problem. With `clipping=:auto` (default), a clipped tree
+is built if the outputs have limits, and it is kept only if `certify_tree` certifies it (worst-case
+error ≤ `clip_tol`); otherwise a tree without clipping is built.
+"""
 function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals=1e12,
-        dual=false, clipping=false, balancing_level=0, hp_tol = 1e-5, fb_tol=1e-5)
+        dual=false, clipping=:auto, balancing_level=0, hp_tol = 1e-5, fb_tol=1e-5, clip_tol=1e-5)
     if sol.status != :Solved
         verbose > 0 && @warn "Cannot build binary search tree. Solution status: $(sol.status)"
         return nothing
     end
+    if clipping == :auto
+        lims = sol.problem.out_lims
+        has_lims = !isempty(lims) && size(lims,1) == size(sol.CRs[1].z,2) && any(abs.(lims) .< 1e29)
+        if !dual && has_lims
+            bst = build_tree(sol; daqp_settings, verbose, max_reals, dual, clipping=true,
+                             balancing_level, hp_tol, fb_tol)
+            isnothing(bst) && return nothing
+            cert = certify_tree(bst, sol; tol=clip_tol, verbose=0)
+            cert.certified && return bst
+            verbose > 0 && @info "Clipping is not exact for this problem (max error $(cert.max_error)), building tree without clipping"
+        end
+        clipping = false
+    end
     verbose > 0 && @info "Building binary search tree"
 
-    CRs = clipping ? get_unsaturated(sol.CRs) : sol.CRs
+    CRs = clipping ? get_unsaturated(sol.CRs; out_lims=sol.problem.out_lims) : sol.CRs
 
     if(length(CRs) == 1) # Single region => can directly return
         zlims = clipping ? sol.problem.out_lims : zeros(0,2)

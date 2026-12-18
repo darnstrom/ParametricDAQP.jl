@@ -10,7 +10,7 @@ function write_array(f,A,name,type)
 end
 
 function codegen(sol::Solution;dir="codegen",fname="pdaqp", float_type="float", c_float_store=float_type, int_type=nothing,
-        max_reals=1e12, dual = false, clipping=false,
+        max_reals=1e12, dual = false, clipping=:auto,
         store_transpose=false, store_offset=false)
     bst = build_tree(sol;max_reals,dual,clipping);
     isnothing(bst) && return -1

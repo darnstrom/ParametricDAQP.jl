@@ -419,18 +419,25 @@ function get_critical_regions(sol::Solution)
     return [denormalize(cr,sol.scaling,sol.translation) for cr in sol.CRs]
 end
 ## Get unsaturated regions
-function get_unsaturated(CRs::Vector{CriticalRegion};tol = 1e-5)
+# Regions that are not saturated. With out_lims, a region is saturated if all of its outputs are
+# constant and at one of their limits (otherwise, if all of its outputs are constant)
+function get_unsaturated(CRs::Vector{CriticalRegion};tol = 1e-5, out_lims = nothing)
     fbs, reg2fb = get_feedbacks(CRs)
     Nr = length(CRs)
     unsat_ids = Int[]
     for (k,f) in enumerate(fbs)
-        if  norm(f[1:end-1,:],Inf) > tol
+        if !is_saturated(f, out_lims; tol)
             append!(unsat_ids,findall(reg2fb[i] == k for i in 1:Nr))
         end
     end
     return CRs[unsat_ids]
 end
-## Get limits of out variables
+function is_saturated(f, out_lims; tol=1e-5)
+    norm(f[1:end-1,:],Inf) > tol && return false
+    isnothing(out_lims) && return true
+    size(out_lims,1) == size(f,2) || return false
+    return all(abs(f[end,k]-out_lims[k,1]) ≤ tol || abs(f[end,k]-out_lims[k,2]) ≤ tol for k in 1:size(f,2))
+end
 function get_lims(A,b,W,out_inds)
     zlims = [-1e30*ones(length(out_inds)) 1e30*ones(length(out_inds))]
     for (k,id) in enumerate(out_inds)
