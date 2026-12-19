@@ -148,7 +148,7 @@ function classify_regions(CRs,hps, reg2hp, wss; reg_ids = nothing, hp_ids = noth
     else
         chunks = collect(Iterators.partition(reg_ids, max(1,cld(length(reg_ids),8nw))))
         pool = Channel{Int}(nw); foreach(k->put!(pool,k), 1:nw)
-        Threads.@threads :dynamic for chunk in chunks
+        Threads.@threads for chunk in chunks
             k = take!(pool)
             for i in chunk
                 classify_region!(nmat,pmat,i,wss[k],CRs,hps,reg2hp,hp_ids,nbr,branches,eps_gap,
@@ -629,7 +629,7 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
             end
         else
             pool = Channel{Int}(nt); foreach(k->put!(pool,k), 1:nt)
-            Threads.@threads :dynamic for b in eachindex(batch)
+            Threads.@threads for b in eachindex(batch)
                 k = take!(pool)
                 reg_ids, branches, _, witnesses = batch[b]
                 splits[b] = get_split(CRs,hps,reg2hp,reg_ids,pregs,nregs,branches,criterions_t[k],ws[k:k],
@@ -639,7 +639,7 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
         end
         # Check in parallel if one feedback can be used for all regions in the new nodes
         leaf_checks = zeros(Int,2,length(batch))
-        Threads.@threads :dynamic for k in eachindex(leaf_checks)
+        Threads.@threads for k in eachindex(leaf_checks)
             side, b = mod1(k,2), cld(k,2)
             leaf_checks[k] = check_leaf(splits[b], batch[b][2], side)
         end

@@ -156,7 +156,7 @@ function certify_tree(bst::BinarySearchTree, sol::Solution; eps=1e-8, tol=1e-6, 
     end
     results = Vector{Any}(undef,length(nodes))
     pool = Channel{Int}(nt); foreach(k->put!(pool,k), 1:nt)
-    Threads.@threads :dynamic for i in eachindex(nodes)
+    Threads.@threads for i in eachindex(nodes)
         k = take!(pool)
         results[i] = certify_subtree(data, nodes[i], wss[k])
         put!(pool,k)
