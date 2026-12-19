@@ -1,5 +1,8 @@
 ## mpsolve 
 # Compute the explicit solution to multi-parameteric QP
+# If mpQP contains stage_ids (the stage of each constraint), the explicit solution is built stage by stage,
+# which is often much faster for MPC problems. For MPC, the stage of a constraint should be the last control
+# move that it depends on. (Other stage_ids give the same solution, but less efficiently.)
 function mpsolve(mpQP,Θ;opts=nothing, AS0 = nothing)
     opts = Settings(opts)
     # Hande bounds 
@@ -26,6 +29,7 @@ function mpsolve(mpQP,Θ;opts=nothing, AS0 = nothing)
 
     # Setup parametric problem and normalize
     prob =  setup_mpp(mpQP; fix_ids, fix_vals)
+    Θ0 = Θ
     prob, Θ, tf = normalize_parameters(prob,Θ)
     if(isnothing(prob)) # Θ makes the problem trivially infeasible
         @warn "The parameter region of interest is empty"
@@ -47,6 +51,13 @@ function mpsolve(mpQP,Θ;opts=nothing, AS0 = nothing)
             info = (solve_time = 0, nCR = 0, nLPs = 0, nExplored = 0, status=:Solved)
         end
         return Solution(prob,F,tf.scaling,tf.center,opts,info.status), info
+    end
+
+    # Exploit the stages of the constraints, if given
+    if(isnothing(AS0) && hasproperty(mpQP,:stage_ids) && !isnothing(mpQP.stage_ids) &&
+       hasproperty(mpQP,:b) && prob isa MPLDP)
+        sol = stagewise_explicit(get_qp(mpQP,Θ0,fix_ids,fix_vals)..., prob, Θ, mpQP.stage_ids; opts)
+        isnothing(sol) || return Solution(prob,sol[1],tf.scaling,tf.center,opts,sol[2].status), sol[2]
     end
 
     # Compute AS0 and start
@@ -138,11 +149,17 @@ end
 function isoptimal(as,ws,prob,opts)
     # Extract AS and IS for current candidate
     uint2as(as,ws)
+    return isoptimal(ws,prob,opts)
+end
+function isoptimal(ws,prob,opts)
     ws.nAS > prob.n  && return nothing,true,false # LICQ trivially broken
 
-    # Compute λ and μ 
-    up, down = compute_λ_and_μ(ws,prob,opts)
+    # Compute λ and μ (most candidates can be discarded directly based on λ)
+    up, down = compute_λ(ws,prob,opts)
     (up || down) && return nothing,up,down # Degeneracy
+    is_box_infeasible(ws,ws.m0+1:ws.m0+ws.nAS) && return nothing,false,false
+    compute_μ(ws,prob)
+    is_box_infeasible(ws,ws.m0+ws.nAS+1:ws.m0+length(ws.AS)) && return nothing,false,false
 
     # Reset feasibility workspace
     reset_workspace(ws) 
@@ -155,6 +172,20 @@ function isoptimal(as,ws,prob,opts)
     else
         return nothing,false,false
     end
+end
+
+# Is a'θ ≤ b violated for all -1 ≤ θ ≤ 1?
+function is_box_infeasible(A::AbstractMatrix,i,b;tol=1e-6,nth=size(A,1)) # (a = A[1:nth,i])
+    n1, n2 = 0.0, 0.0
+    @inbounds for l in 1:nth
+        n1 += abs(A[l,i]); n2 += abs2(A[l,i])
+    end
+    return b + n1 < -tol*sqrt(n2) - 1e-12
+end
+function is_box_infeasible(ws::Workspace,ids)
+    ws.has_box || return false
+    is_free(i) = i ≤ ws.m0+ws.nAS && ws.is_equality[ws.intAS[i-ws.m0]] # (multipliers for equality constraints)
+    return any(i -> !is_free(i) && is_box_infeasible(ws.Ath,i,ws.bth[i]), ids)
 end
 
 function normalize_model(ws;eps_zero=1e-12)
@@ -195,8 +226,8 @@ function normalize_model(ws;eps_zero=1e-12)
     ws.m=length(ws.AS)+ws.m0;
     return true
 end
-## Compute slacks 
-function compute_λ_and_μ(ws,prob::Union{MPLDP,MPVI},opts)
+## Compute multipliers and slacks
+function compute_λ(ws,prob::Union{MPLDP,MPVI},opts)
     if(prob isa MPVI)
         luF = lu!(prob.AHinvA[ws.AS, ws.AS]', opts.pivot ? RowMaximum() : NoPivot(), check=false)
         !issuccess(luF) && return true, false # LICQ broken -> explore up, do not explore down
@@ -240,7 +271,13 @@ function compute_λ_and_μ(ws,prob::Union{MPLDP,MPVI},opts)
     λC = @view ws.bth[ws.m0+1:ws.m0+ws.nAS]
     λTH .= @view prob.d[1:end-1,ASpiv]; rdiv!(rdiv!(λTH, U), L)
     λC .= -@view prob.d[end,ASpiv]; rdiv!(rdiv!(λC',U),L)
-    # Compute μ
+    return false,false
+end
+
+function compute_μ(ws,prob::Union{MPLDP,MPVI})
+    AS = ws.intAS
+    λTH = @view ws.Ath[:,ws.m0+1:ws.m0+ws.nAS]
+    λC = @view ws.bth[ws.m0+1:ws.m0+ws.nAS]
     μTH = @view ws.Ath[:,ws.m0+ws.nAS+1:end]
     μC = @view ws.bth[ws.m0+ws.nAS+1:end]
 
@@ -253,10 +290,11 @@ function compute_λ_and_μ(ws,prob::Union{MPLDP,MPVI},opts)
 
     μTH .= @view prob.d[1:end-1,IS]; mul!(μTH,λTH,AHinvA_AI,1,-1)
     μC .=  @view prob.d[end,IS]; mul!(μC',λC',AHinvA_AI,1,1)
-    return false, false
+    return
 end
 
-function compute_λ_and_μ(ws,prob::MPQP,opts)
+compute_μ(ws,prob::MPQP) = nothing # (μ is computed together with λ)
+function compute_λ(ws,prob::MPQP,opts)
     ws.nAS < prob.rank_defficiency && return false,true  # Trivially degenerate
 
     Q,R = qr(prob.A[ws.AS,:]')
