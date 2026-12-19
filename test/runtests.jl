@@ -540,23 +540,6 @@ end
     bad = ParametricDAQP.BinarySearchTree(bst.halfplanes,fbs,bst.hp_list,bst.children,bst.depth,bst.duals,bst.clipping)
     @test !ParametricDAQP.certify_tree(bad,sol;verbose=0).certified
 
-    # Condensed MPC (double integrator) with input and state constraints
-    A = [1.0 1; 0 1]; B = [0.5; 1.0;;]; N = 5
-    Φ = reduce(vcat,[A^k for k in 1:N]); Γ = zeros(2N,N)
-    for k in 1:N, j in 1:k
-        Γ[2k-1:2k,j] = A^(k-j)*B
-    end
-    G = [I(N); Γ]; E = [zeros(N,2); Φ]; bb = [ones(N); repeat([5.0,2.0],N)]
-    mpQP = (H=Γ'Γ+0.1I, f=zeros(N), F=Γ'Φ, A=[G;-G], b=[bb;bb], B=[-E;E], out_inds=[1])
-    Θ = (lb=[-5.0,-2.0], ub=[5.0,2.0])
-    sol,info = ParametricDAQP.mpsolve(mpQP,Θ;opts=Dict(:verbose=>0))
-    bsts = Dict(clipping => ParametricDAQP.build_tree(sol;verbose=0,clipping) for clipping in (false,true))
-    for bst in values(bsts)
-        @test ParametricDAQP.certify_tree(bst,sol;verbose=0).certified
-    end
-    @test !isempty(bsts[true].clipping)
-    @test length(bsts[true].hp_list) ≤ length(bsts[false].hp_list)
-
     # Triple integrator: close halfplanes, and copies of halfplanes that are close to the coordinate planes
     dt,N,nx = 0.2,10,3
     A,B = [1 dt dt^2/2; 0 1 dt; 0 0 1], [dt^3/6; dt^2/2; dt]
@@ -567,21 +550,14 @@ end
     end
     H = Γ'*Γ+0.1*I(N)
     mpQP = (H=(H+H')/2, f=zeros(N), F=Γ'*Φ, A=[I(N);-I(N);Γ;-Γ], b=[ones(2N);4*ones(2*nx*N)],
-            B=[zeros(2N,nx);-Φ;Φ], out_inds=1:1, out_lims=[-1.0 1.0])
-    Θ = (A=zeros(nx,0), b=zeros(0), lb=-3*ones(nx), ub=3*ones(nx))
+            B=[zeros(2N,nx);-Φ;Φ], out_inds=[1])
+    Θ = (ub=3*ones(nx), lb=-3*ones(nx))
     sol,_ = ParametricDAQP.mpsolve(mpQP,Θ;opts=Dict(:verbose=>0))
+    # Exact trees, and approximate trees (smaller, with an error that is below max_error)
     for clipping in (false,true)
         bst = ParametricDAQP.build_tree(sol;verbose=0,clipping)
         @test ParametricDAQP.certify_tree(bst,sol;verbose=0).certified
-    end
-
-    # build_tree warns if the tree is not certified (here: an impossible feedback tolerance)
-    @test_logs (:warn,r"does not give the correct solution") match_mode=:any ParametricDAQP.build_tree(sol;verbose=0,clipping=false,fb_tol=0.3)
-    @test_logs ParametricDAQP.build_tree(sol;verbose=0,clipping=false)
-
-    # Approximate trees: smaller, with an error that is below max_error
-    for clipping in (false,true)
-        bst = ParametricDAQP.build_tree(sol;verbose=0,clipping)
+        @test isempty(bst.clipping) == !clipping
         bst_approx = ParametricDAQP.build_tree(sol;verbose=0,clipping,max_error=0.01)
         cert = ParametricDAQP.certify_tree(bst_approx,sol;verbose=0,tol=0.01+1e-6)
         @test cert.certified
@@ -590,6 +566,10 @@ end
         N = length(bst_approx.hp_list) # All feedbacks are used
         @test sort(unique(c-N for c in bst_approx.children if c > N)) == 1:length(bst_approx.feedbacks)
     end
+
+    # With certify=true, build_tree warns if the tree is not certified (here: an impossible feedback tolerance)
+    @test_logs (:warn,r"does not give the correct solution") match_mode=:any ParametricDAQP.build_tree(sol;verbose=0,clipping=false,fb_tol=0.3,certify=true)
+    @test_logs ParametricDAQP.build_tree(sol;verbose=0,clipping=false,certify=true)
 end
 
 @testset "Folding of BST" begin

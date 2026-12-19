@@ -57,7 +57,6 @@ function get_halfplanes(CRs; tol=1e-8)
     return hcat(hps...), reg2hp
 end
 
-
 # Remove halfplanes that have regions on both sides that all have the same feedback.
 # Halfplanes with regions on only one side are kept: they are normally on the boundary of the feasible set,
 # but can also be a copy of another halfplane that was not recognized as such (and are then needed).
@@ -72,25 +71,6 @@ function separating_halfplanes(hps, reg2hp, fb_ids)
     old2new = Dict(h => k for (k,h) in enumerate(keep))
     new_reg2hp = [Dict(old2new[h] => sgn for (h,sgn) in r2h if haskey(old2new,h)) for r2h in reg2hp]
     return hps[:,keep], new_reg2hp
-end
-
-function merge_saturated(fbs, fb_ids, lims; tol=1e-5)
-    key2id = Dict{Vector{Int},Int}()
-    new_fbs, old2new = Matrix{Float64}[], zeros(Int,length(fbs))
-    for (k,f) in enumerate(fbs)
-        if is_saturated(f, lims; tol)
-            key = [abs(f[end,j]-lims[j,2]) ≤ tol ? 1 : -1 for j in 1:size(f,2)]
-            old2new[k] = get!(key2id, key) do
-                fsat = zeros(size(f)); fsat[end,:] = [key[j] == 1 ? lims[j,2] : lims[j,1] for j in 1:size(f,2)]
-                push!(new_fbs, fsat)
-                length(new_fbs)
-            end
-        else
-            push!(new_fbs, f)
-            old2new[k] = length(new_fbs)
-        end
-    end
-    return new_fbs, old2new[fb_ids]
 end
 
 # Group the regions by feedback: two feedbacks are the same if ‖z_i-z_j‖∞ ≤ tol (with transitivity).
@@ -126,47 +106,17 @@ function get_feedbacks(CRs; tol=1e-5)
     return Z, ids
 end
 
-# Bounding box and Chebyshev center of each region (2n_θ+1 LPs per region), used to decide
-# classifications without solving LPs
-function region_boxes(CRs)
-    nth = size(CRs[1].Ath,1)
-    boxes = Vector{NTuple{2,Vector{Float64}}}(undef,length(CRs))
-    centers = Vector{Vector{Float64}}(undef,length(CRs))
-    radii = zeros(length(CRs))
-    c = zeros(nth)
-    for (i,cr) in enumerate(CRs)
-        lo, hi = fill(-Inf,nth), fill(Inf,nth)
-        A, bu = Matrix(cr.Ath'), cr.bth
-        bl, sense = fill(-1e30,length(bu)+1), zeros(Cint,length(bu)+1)
-        for d in 1:nth, s in (1,-1)
-            c .= 0; c[d] = s
-            x,_,exitflag,_ = DAQPBase.linprog(c,A,bu,bl[1:end-1],sense[1:end-1])
-            exitflag == 1 || continue
-            s == 1 ? (lo[d] = x[d]) : (hi[d] = x[d])
-        end
-        boxes[i] = (lo,hi)
-        # Chebyshev center: max r s.t. Aθ + r‖aᵢ‖ ≤ b, r ≤ 1
-        Ac = [A [norm(view(A,k,:)) for k in 1:size(A,1)]; zeros(1,nth) 1.0]
-        x,_,exitflag,_ = DAQPBase.linprog([zeros(nth);-1.0],Ac,[bu;1.0],bl,sense)
-        centers[i], radii[i] = exitflag == 1 ? (x[1:nth], x[end]) : (zeros(0), 0.0)
-    end
-    return (boxes=boxes, centers=centers, radii=radii)
-end
-
 # Classify the regions w.r.t. the halfplanes a'θ ≤ b (each region shrunk by eps_gap):
 #   nregs[j][i]: region i has points with a'θ ≥ b + eps_gap
 #   pregs[j][i]: region i has points with a'θ ≤ b - eps_gap
 # Each case is decided by an LP, unless it can be decided beforehand by
-#   - the bounding box of the region (infeasible, with a margin since the box is computed by LPs),
-#   - the Chebyshev center of the region, the point stored in the region, or a point found by an
-#     LP for the parent node (feasible).
+#   - the point stored in the region, or a point found by an LP for the parent node (feasible),
 #   - the classification of the full regions, if given in full_class=(nregs,pregs) (infeasible: a set that
 #     is proven to be empty remains empty when branches are added).
 # The regions are classified in parallel, with one workspace in wss per thread.
 function classify_regions(CRs,hps, reg2hp, wss; reg_ids = nothing, hp_ids = nothing, branches = nothing, verbose=1,
-        boxes = nothing, witnesses = nothing, collect_witnesses = false,
+        witnesses = nothing, collect_witnesses = false,
         full_class = nothing, min_parallel_work = 5000)
-    wss isa AbstractVector || (wss = [wss])
     eps_gap=1e-8+1e-12
     reg_ids = isnothing(reg_ids) ?  (1:length(CRs)) : findall(reg_ids)
     isnothing(hp_ids) && (hp_ids = 1:size(hps,2))
@@ -191,7 +141,7 @@ function classify_regions(CRs,hps, reg2hp, wss; reg_ids = nothing, hp_ids = noth
     prog = Progress(length(reg_ids); enabled = (verbose >= 2), desc="Presplitting")
     if nw == 1
         for i in reg_ids
-            classify_region!(nmat,pmat,i,wss[1],CRs,hps,reg2hp,hp_ids,nbr,branches,boxes,eps_gap,
+            classify_region!(nmat,pmat,i,wss[1],CRs,hps,reg2hp,hp_ids,nbr,branches,eps_gap,
                              witnesses,wn,wp,pos[i],full_class)
             next!(prog)
         end
@@ -201,7 +151,7 @@ function classify_regions(CRs,hps, reg2hp, wss; reg_ids = nothing, hp_ids = noth
         Threads.@threads :dynamic for chunk in chunks
             k = take!(pool)
             for i in chunk
-                classify_region!(nmat,pmat,i,wss[k],CRs,hps,reg2hp,hp_ids,nbr,branches,boxes,eps_gap,
+                classify_region!(nmat,pmat,i,wss[k],CRs,hps,reg2hp,hp_ids,nbr,branches,eps_gap,
                                  witnesses,wn,wp,pos[i],full_class)
                 next!(prog)
             end
@@ -218,9 +168,8 @@ function classify_regions(CRs,hps, reg2hp, wss; reg_ids = nothing, hp_ids = noth
     return nregs, pregs, (wn=wn, wp=wp, pos=pos)
 end
 
-function classify_region!(nmat,pmat,i,ws,CRs,hps,reg2hp,hp_ids,nbr,branches,boxes,eps_gap,
+function classify_region!(nmat,pmat,i,ws,CRs,hps,reg2hp,hp_ids,nbr,branches,eps_gap,
                           witnesses=nothing,wn=nothing,wp=nothing,k=0,full_class=nothing)
-    box_tol = 1e-6
     nth = size(hps,1)-1
     mi = length(CRs[i].bth)
     ws.A[:,1+nbr+1:1+nbr+mi] = CRs[i].Ath
@@ -231,8 +180,6 @@ function classify_region!(nmat,pmat,i,ws,CRs,hps,reg2hp,hp_ids,nbr,branches,boxe
     # (Without branches, the point of the region is used as in earlier versions)
     th = CRs[i].th
     th_inside = !isnothing(branches) && is_inside(th,ws,m)
-    ct = isnothing(boxes) ? th : boxes.centers[i]
-    ct_inside = !isnothing(boxes) && boxes.radii[i] > eps_gap && is_inside(ct,ws,m)
     w = isnothing(witnesses) ? th : get(witnesses,i,th)
     w_inside = !isnothing(witnesses) && haskey(witnesses,i) && is_inside(w,ws,m;tol=1e-10)
 
@@ -250,30 +197,15 @@ function classify_region!(nmat,pmat,i,ws,CRs,hps,reg2hp,hp_ids,nbr,branches,boxe
         a, b = view(hps,1:nth,hj), hps[end,hj]
 
         # Cases that are infeasible
-        neg_possible, pos_possible = true, true
-        if !isnothing(full_class) && hj ≤ length(full_class[1]) # (cuts are not classified beforehand)
-            neg_possible, pos_possible = full_class[1][hj][i], full_class[2][hj][i]
-        end
-        if !isnothing(boxes) && (neg_possible || pos_possible)
-            lo,hi = boxes.boxes[i]
-            amax, amin = 0.0, 0.0
-            for d in 1:nth
-                amax += max(a[d]*lo[d],a[d]*hi[d])
-                amin += min(a[d]*lo[d],a[d]*hi[d])
-            end
-            amax < b + eps_gap - box_tol && (neg_possible = false)
-            amin > b - eps_gap + box_tol && (pos_possible = false)
-        end
+        neg_possible = isnothing(full_class) || full_class[1][hj][i]
+        pos_possible = isnothing(full_class) || full_class[2][hj][i]
 
         # Cases that are feasible
         slack = length(th) == nth ? dot(a,th)-b : NaN
-        slack_ct = ct_inside ? dot(a,ct)-b : NaN
         slack_w = w_inside ? dot(a,w)-b : NaN
         neg_pt = (isnothing(branches) ? (slack > eps_gap ? th : nothing) : (th_inside && slack ≥ eps_gap ? th : nothing))
-        isnothing(neg_pt) && slack_ct ≥ eps_gap && (neg_pt = ct)
         isnothing(neg_pt) && slack_w ≥ eps_gap && (neg_pt = w)
         pos_pt = (isnothing(branches) ? (slack < -eps_gap ? th : nothing) : (th_inside && slack ≤ -eps_gap ? th : nothing))
-        isnothing(pos_pt) && slack_ct ≤ -eps_gap && (pos_pt = ct)
         isnothing(pos_pt) && slack_w ≤ -eps_gap && (pos_pt = w)
 
         # Negative
@@ -338,18 +270,11 @@ function locally_separating(hp_ids, reg2hp, reg_ids, fb_ids)
     return isempty(sep_ids) ? hp_ids : sep_ids
 end
 
-function get_split(CRs,hps,reg2hp,reg_ids,pregs,nregs,branches,criterions,ws,hp_ids_bit;balancing_level=0,boxes=nothing,
-        witnesses=nothing, facet_regs=reg_ids, forced=0, fb_ids=nothing, n_candidates=20)
+function get_split(CRs,hps,reg2hp,reg_ids,pregs,nregs,branches,criterions,ws,hp_ids_bit;balancing_level=0,
+        witnesses=nothing, fb_ids=nothing, n_candidates=20)
     no_wits = (Dict{Int,Vector{Float64}}(), Dict{Int,Vector{Float64}}())
-    if forced > 0 # Split with a given halfplane
-        nr,pr,wits = classify_regions(CRs,hps,reg2hp,ws;reg_ids,hp_ids=[forced],branches,verbose=0,
-                                      boxes, witnesses, collect_witnesses=true, full_class=(nregs,pregs))
-        wneg = Dict(i => wits.wn[:,1,wits.pos[i]] for i in findall(nr[1]) if !isnan(wits.wn[1,1,wits.pos[i]]))
-        wpos = Dict(i => wits.wp[:,1,wits.pos[i]] for i in findall(pr[1]) if !isnan(wits.wp[1,1,wits.pos[i]]))
-        return forced, (nr[1],pr[1]), (wneg,wpos)
-    end
     fill!(hp_ids_bit,false)
-    for i in findall(facet_regs) # (candidate halfplanes are the facets of these regions)
+    for i in findall(reg_ids)
         for hp in reg2hp[i]
             hp_ids_bit[first(hp)] = true
         end
@@ -371,7 +296,7 @@ function get_split(CRs,hps,reg2hp,reg_ids,pregs,nregs,branches,criterions,ws,hp_
     end
     if length(branches) > 0 && min_val > 1# Compute the actual split
         nr,pr,wits = classify_regions(CRs,hps,reg2hp,ws;reg_ids,hp_ids,branches,verbose=0,
-                                      boxes, witnesses, collect_witnesses=true, full_class=(nregs,pregs))
+                                      witnesses, collect_witnesses=true, full_class=(nregs,pregs))
         splits = tuple.(nr,pr)
         cls_hp_ids = hp_ids
         for c in criterions
@@ -544,12 +469,12 @@ being the most promising are compared.
 With `max_error > 0`, the outputs of the tree are allowed to differ by at most `max_error` (in the
 units of the outputs) from the solution. This can reduce the number of nodes significantly.
 
-With `certify=true` (default), the error of the tree is certified with [`certify_tree`](@ref), and a
+With `certify=true`, the error of the tree is certified with [`certify_tree`](@ref), and a
 warning is given if the tree does not give the solution in `sol` (up to `max_error`).
 """
 function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals=1e12,
         dual=false, clipping=:auto, balancing_level=0, hp_tol=1e-8, fb_tol=1e-5,
-        certify=true, max_error=0.0, n_candidates=20)
+        certify=false, max_error=0.0, n_candidates=20)
     if sol.status != :Solved
         verbose > 0 && @warn "Cannot build binary search tree. Solution status: $(sol.status)"
         return nothing
@@ -577,10 +502,6 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
     hps,reg2hp = get_halfplanes(CRs;tol=hp_tol)
     fbs, fb_ids = get_feedbacks(CRs;tol=fb_tol)
 
-    # With clipping, feedbacks where all outputs are saturated are replaced by the exact limits, and
-    # feedbacks that are saturated at the same limits are merged (they can otherwise differ slightly)
-    clipping && ((fbs, fb_ids) = merge_saturated(fbs, fb_ids, lims; tol=fb_tol))
-
     # Only halfplanes that are facets of regions with different feedbacks are needed to separate the
     # feedbacks (a path between two regions with different feedbacks crosses such a facet)
     hps, reg2hp = separating_halfplanes(hps, reg2hp, fb_ids)
@@ -590,14 +511,6 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
     # with other feedbacks, as long as the clipped feedback of the leaf gives the saturated value
     saturated_fb = clipping ? [is_saturated(f,lims) for f in fbs] : falses(nfbs)
     prim_ids = [saturated_fb[fb_ids[i]] ? 0 : fb_ids[i] for i in 1:Nr]
-    unsat_regs = BitVector(prim_ids .> 0)
-    # With clipping, only the facets of unsaturated regions are used for splitting as long as there
-    # are several unsaturated feedbacks in a node (saturated regions are then rarely the reason to split)
-    function facet_regions(reg_ids)
-        clipping || return reg_ids
-        length(unique(prim_ids[reg_ids .& unsat_regs])) ≥ 2 || return reg_ids
-        return reg_ids .& unsat_regs
-    end
     # Approximate number of real numbers
     n_reals = length(hps) + nfbs*length(fbs[1])
     dual && (n_reals += Nr*(sol.problem.n_theta+1)*length(sol.problem.norm_factors))
@@ -610,8 +523,7 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
     ws = [setup_daqp_workspace(sol.problem.n_theta, nc_max) for _ in 1:Threads.nthreads()]
 
     # Do initial classification
-    boxes = region_boxes(CRs)
-    nregs,pregs = classify_regions(CRs,hps,reg2hp,ws;verbose,boxes)
+    nregs,pregs = classify_regions(CRs,hps,reg2hp,ws;verbose)
 
     function get_extream_fbs(splits::Tuple{BitVector,BitVector}, fb_ids, seen_buffer, extreama)
         s_left, s_right = splits
@@ -647,18 +559,14 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
     hp_ids_bit_t = [falses(size(hps,2)) for _ in 1:nt]
 
     get_fbid = s->Set{Int}(fb_ids[s])
-    Nhp0 = size(hps,2) # (halfplanes after this are cuts for clipping)
 
     # Feedback that is compatible with all regions in a cell, or 0 if there is none.
     # Region i is compatible with feedback F if, for each output, its law equals that of F or
     #  - it is saturated at a limit that the output of F reaches in the intersection of the cell and region i
     #    (with clipping), or
     #  - the output of F differs by at most max_error in the intersection of the cell and region i.
-    # If there is a single unsaturated feedback F and it is only incompatible since its output k does
-    # not reach the limit of a saturated region, the halfplane "output k of F at the limit" is also
-    # returned: it separates the part of the region where clipping F is exact.
     function compatible_feedback(regs, cell, wits)
-        (clipping || max_error > 0) || return 0, nothing
+        (clipping || max_error > 0) || return 0
         ids = findall(regs)
         cands = sort(unique(fb_ids[ids]), by = f->-count(==(f),view(fb_ids,ids)))
         nth, nz = size(hps,1)-1, size(fbs[1],2)
@@ -668,33 +576,22 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
             x,exitflag = solve_lp(c, [Acell CRs[i].Ath], [bcell; CRs[i].bth])
             return exitflag == 1 ? dot(c,x) : Inf
         end
-        # Returns (is output k compatible?, cut)
+        # Is output k of F compatible with region i?
         function compatible_output(F,i,k,tol)
             G = CRs[i].z
-            norm(F[:,k]-G[:,k],Inf) ≤ fb_tol && return true, nothing
+            norm(F[:,k]-G[:,k],Inf) ≤ fb_tol && return true
             if clipping && norm(G[1:end-1,k],Inf) ≤ fb_tol
                 if abs(G[end,k]-lims[k,2]) ≤ fb_tol # upper limit
-                    lp_min(F[1:end-1,k],i) + F[end,k] ≥ lims[k,2] - max(1e-8,tol) && return true, nothing
-                    # cut: F_k'θ ≥ upper  <=>  -F_k'θ ≤ F_end - upper
-                    return false, [-F[1:end-1,k]; F[end,k]-lims[k,2]]
+                    return lp_min(F[1:end-1,k],i) + F[end,k] ≥ lims[k,2] - max(1e-8,tol)
                 elseif abs(G[end,k]-lims[k,1]) ≤ fb_tol # lower limit
-                    -lp_min(-F[1:end-1,k],i) + F[end,k] ≤ lims[k,1] + max(1e-8,tol) && return true, nothing
-                    # cut: F_k'θ ≤ lower
-                    return false, [F[1:end-1,k]; lims[k,1]-F[end,k]]
+                    return -lp_min(-F[1:end-1,k],i) + F[end,k] ≤ lims[k,1] + max(1e-8,tol)
                 end
             end
-            tol > 0 || return false, nothing
+            tol > 0 || return false
             d = F[:,k]-G[:,k]
-            return -lp_min(-d[1:end-1],i) + d[end] ≤ tol && lp_min(d[1:end-1],i) + d[end] ≥ -tol, nothing
+            return -lp_min(-d[1:end-1],i) + d[end] ≤ tol && lp_min(d[1:end-1],i) + d[end] ≥ -tol
         end
-        function is_compatible(fid,tol)
-            for i in ids, k in 1:nz
-                fb_ids[i] == fid && continue
-                ok, cut = compatible_output(fbs[fid],i,k,tol)
-                ok || return false, cut
-            end
-            return true, nothing
-        end
+        is_compatible(fid,tol) = all(fb_ids[i] == fid || all(k->compatible_output(fbs[fid],i,k,tol),1:nz) for i in ids)
 
         if max_error > 0
             # Discard feedbacks with too large error at known points in the regions before solving LPs
@@ -703,52 +600,45 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
             ncheck = 0
             for fid in cands
                 all(norm(clamp.(fbs[fid]'*θ,lo,hi)-z,Inf) ≤ max_error for (θ,z) in pts) || continue
-                first(is_compatible(fid,max_error)) && return fid, nothing
+                is_compatible(fid,max_error) && return fid
                 (ncheck += 1) == 8 && break
             end
         end
-        (!clipping || length(cands) > 4) && return 0, nothing
-        single_unsat = length(unique(filter(>(0),prim_ids[ids]))) == 1
-        for fid in cands
-            ok, cut = is_compatible(fid,0.0)
-            ok && return fid, nothing
-            single_unsat && !saturated_fb[fid] && return 0, cut # (cut for the unsaturated feedback)
-        end
-        return 0, nothing
+        (!clipping || length(cands) > 4) && return 0
+        k = findfirst(fid->is_compatible(fid,0.0),cands)
+        return isnothing(k) ? 0 : cands[k]
     end
     # compatible_feedback for the child on a given side (1: above, 2: below) of the split of a node
     function check_leaf(split, branches, side)
         hp_id, regs, wits = split
-        (isempty(hp_id) || length(get_fbid(regs[side])) ≤ 1) && return 0, nothing
+        (isempty(hp_id) || length(get_fbid(regs[side])) ≤ 1) && return 0
         return compatible_feedback(regs[side], branches ∪ [(hp_id, side == 1 ? -1 : 1)], wits[side])
     end
     # Start exploration
     hp_list, jump_list = Int[0],Int[0]
     depth = 0
-    U = [(trues(length(CRs)),[],1,Dict{Int,Vector{Float64}}(),0)]
+    U = [(trues(length(CRs)),[],1,Dict{Int,Vector{Float64}}())]
     while !isempty(U)
         # Split a batch of nodes in parallel (DFS order, since the final layout is determined in fold_tree)
         batch = [pop!(U) for _ in 1:min(length(U), 4nt)]
         splits = Vector{Any}(undef,length(batch))
         if length(batch) == 1 || nt == 1 # (the classification of a single node is parallelized instead)
-            for (b,(reg_ids, branches, _, witnesses, forced)) in enumerate(batch)
+            for (b,(reg_ids, branches, _, witnesses)) in enumerate(batch)
                 splits[b] = get_split(CRs,hps,reg2hp,reg_ids,pregs,nregs,branches,criterions_t[1],ws,
-                                      hp_ids_bit_t[1]; balancing_level, boxes, witnesses,
-                                      facet_regs=facet_regions(reg_ids), forced, fb_ids, n_candidates)
+                                      hp_ids_bit_t[1]; balancing_level, witnesses, fb_ids, n_candidates)
             end
         else
             pool = Channel{Int}(nt); foreach(k->put!(pool,k), 1:nt)
             Threads.@threads :dynamic for b in eachindex(batch)
                 k = take!(pool)
-                reg_ids, branches, _, witnesses, forced = batch[b]
-                splits[b] = get_split(CRs,hps,reg2hp,reg_ids,pregs,nregs,branches,criterions_t[k],ws[k],
-                                      hp_ids_bit_t[k]; balancing_level, boxes, witnesses,
-                                      facet_regs=facet_regions(reg_ids), forced, fb_ids, n_candidates)
+                reg_ids, branches, _, witnesses = batch[b]
+                splits[b] = get_split(CRs,hps,reg2hp,reg_ids,pregs,nregs,branches,criterions_t[k],ws[k:k],
+                                      hp_ids_bit_t[k]; balancing_level, witnesses, fb_ids, n_candidates)
                 put!(pool,k)
             end
         end
         # Check in parallel if one feedback can be used for all regions in the new nodes
-        leaf_checks = Matrix{Any}(undef,2,length(batch))
+        leaf_checks = zeros(Int,2,length(batch))
         Threads.@threads :dynamic for k in eachindex(leaf_checks)
             side, b = mod1(k,2), cld(k,2)
             leaf_checks[k] = check_leaf(splits[b], batch[b][2], side)
@@ -788,19 +678,13 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
                     hp_list[next] = first(fb_cands)
                 else
                     new_branches = branches ∪ [(hp_id,hp_sign)]
-                    fid, cut = leaf_checks[side,b]
+                    fid = leaf_checks[side,b]
                     if fid > 0
                         jump_list[next] = 0 # pointing at root node -> leaf
                         hp_list[next] = fid
                         continue
                     end
-                    forced = 0
-                    if !isnothing(cut) && !any(b->first(b) > Nhp0, new_branches) # (one cut per path)
-                        cut ./= norm(cut[1:end-1])
-                        hps = [hps cut]; forced = size(hps,2)
-                        foreach(bits->push!(bits,false), hp_ids_bit_t)
-                    end
-                    push!(U,(new_regs, new_branches, next, wits, forced))
+                    push!(U,(new_regs, new_branches, next, wits))
                 end
             end
         end
