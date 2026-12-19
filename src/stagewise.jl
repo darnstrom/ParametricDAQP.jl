@@ -63,6 +63,7 @@ end
 
 # Select rows of K (with full column rank) that are a basis and that have small variations. The variation of a
 # row v is given by the function lower_bound, which computes min v'p over the possible parameters p.
+# Returns the indices of these rows together with all (distinct) normalized rows and their bounds.
 function select_rows(K, lower_bound)
     r = size(K,2)
     norms = [norm(v) for v in eachrow(K)]
@@ -77,7 +78,7 @@ function select_rows(K, lower_bound)
         e = R[k,:]/norm(R[k,:])
         R -= (R*e)*e'
     end
-    return K[ids,:], lb[ids], ub[ids]
+    return ids, K, lb, ub
 end
 
 # Tail problem: the variables in J are optimized, and the variables in P are parameters. The parameters (θ,z_P)
@@ -98,13 +99,19 @@ function tail_problem(qp, Θ, J, P, rows, zlb, zub)
     all(x -> abs(x) < 1e15, [lb;ub]) || return nothing
 
     # Use other linear combinations if these give a tighter box (more candidates can then be discarded directly)
-    T, lbT, ubT = select_rows([F;B]*V, v -> lower_bound(V*v))
+    ids, K, lbK, ubK = select_rows([F;B]*V, v -> lower_bound(V*v))
+    T, lbT, ubT = K[ids,:], lbK[ids], ubK[ids]
     if sum(log, max.(ubT-lbT,1e-9)) - log(abs(det(T))) < sum(log, max.(ub-lb,1e-9))
-        V, lb, ub = V/T, lbT, ubT
+        V, K, lb, ub = V/T, K/T, lbT, ubT
     end
-    δ = 1e-6*max.(ub-lb,1e-3)
+    margin(l,u) = 1e-6*max.(u-l,1e-3)
     tail = (H=qp.H[J,J], f=qp.f[J], F=F*V, A=qp.A[rows,J], b=qp.b[rows], B=B*V)
-    return tail, (lb=lb-δ, ub=ub+δ)
+
+    # Also limit the parameters with the bounds on K*p that are tighter than what is given by the box
+    mid, width = K*(lb+ub)/2, abs.(K)*(ub-lb)/2
+    iu, il = findall(ubK .< mid+0.999*width), findall(lbK .> mid-0.999*width)
+    δ, δK = margin(lb,ub), margin(lbK,ubK)
+    return tail, (A=[K[iu,:]; -K[il,:]]', b=[(ubK+δK)[iu]; (δK-lbK)[il]], lb=lb-δ, ub=ub+δ)
 end
 
 # Sets with at most nmax linearly independent rows of A
@@ -138,7 +145,7 @@ end
 # Find the heads h for which the active set tail ∪ h is optimal in a region. These regions are stored in ws.F, and the
 # active sets in found, together with the constraints that they can be degenerate with (if At is given).
 # The tail is only factorized once, and its multipliers are updated for each h to discard most candidates directly.
-function test_heads!(found, ws, prob, tail, heads, hrows, opts, At)
+function test_heads!(found, ws, prob, tail, heads, hrows, opts, At, never_active)
     K, d, nth = prob.AHinvA, prob.d, prob.n_theta
     C = cholesky(Symmetric(K[tail,tail]), check=false)
     issuccess(C) || return # LICQ is violated
@@ -156,7 +163,7 @@ function test_heads!(found, ws, prob, tail, heads, hrows, opts, At)
         region = first(isoptimal(ws,prob,opts))
         isnothing(region) && continue
         push!(ws.F, region)
-        push!(found, (copy(ws.intAS), isnothing(At) ? Int[] : touching_rows(ws, At)))
+        push!(found, (copy(ws.intAS), isnothing(At) ? Int[] : touching_rows(ws, At, never_active)))
     end
 end
 
@@ -165,7 +172,7 @@ end
 # variables), but since LICQ is violated in this problem they are not part of any of its active sets. If T is such
 # a degenerate active set, the multipliers can be selected such that they are zero outside a linearly independent
 # T₀ ⊆ T, which is hence optimal in this problem, and the constraints in T \ T₀ are among the ones returned here.
-function touching_rows(ws, At)
+function touching_rows(ws, At, never_active)
     AS, IS = findall(ws.AS), findall(ws.IS)
     (isempty(AS) || isempty(IS)) && return Int[]
     U, s, _ = svd(At[:,AS])
@@ -174,7 +181,7 @@ function touching_rows(ws, At)
     E -= U*(U'*E)
     rows = Int[]
     for (k,row) in enumerate(IS)
-        norm(view(E,:,k)) ≤ 1e-9 || continue
+        (never_active[row] || norm(view(E,:,k)) > 1e-9) && continue
         i = ws.m0+ws.nAS+k
         a, b = ws.Ath[:,i], ws.bth[i]
         if ws.sense[i] == 4 # (constant slack)
@@ -183,10 +190,12 @@ function touching_rows(ws, At)
         end
         # Is there a point in the region (without constraint i) where a'θ ≥ b?
         ws.Ath[:,i] .= .-a; ws.bth[i] = -b+1e-9
-        ccall((:daqp_deactivate_constraints,DAQPBase.libdaqp),Cvoid,(Ptr{Cvoid},),ws.DAQP_workspace)
-        ccall((:reset_daqp_workspace,DAQPBase.libdaqp),Cvoid,(Ptr{Cvoid},),ws.DAQP_workspace)
-        isfeasible(ws.DAQP_workspace, ws.m, 0) && push!(rows,row)
-        ws.nLPs += 1
+        if !is_box_infeasible(ws.Ath,i,ws.bth[i])
+            ccall((:daqp_deactivate_constraints,DAQPBase.libdaqp),Cvoid,(Ptr{Cvoid},),ws.DAQP_workspace)
+            ccall((:reset_daqp_workspace,DAQPBase.libdaqp),Cvoid,(Ptr{Cvoid},),ws.DAQP_workspace)
+            isfeasible(ws.DAQP_workspace, ws.m, 0) && push!(rows,row)
+            ws.nLPs += 1
+        end
         ws.Ath[:,i] .= a; ws.bth[i] = b
     end
     return rows
@@ -210,7 +219,7 @@ end
 
 # Find the optimal active sets that are given by tails (from the previous tail problem) ∪ heads, where the heads
 # contain constraints in hrows, and Jh are the variables that are added compared with the previous problem
-function solve_stage(prob, Θ, A, tails, hrows, Jh, opts, tlimit; is_last=false)
+function solve_stage(prob, Θ, A, tails, hrows, Jh, never_active, opts, tlimit; is_last=false)
     heads = head_sets(A[hrows,Jh], length(Jh))
     At = is_last ? nothing : permutedims(A ./ norm.(eachrow(A))) # (normalized rows)
     # LICQ requires that (number of added constraints) + length(head) ≤ length(Jh)
@@ -223,7 +232,7 @@ function solve_stage(prob, Θ, A, tails, hrows, Jh, opts, tlimit; is_last=false)
         while time_ns() ≤ tlimit && !(is_last && nCR[] > opts.region_limit)
             c = Threads.atomic_add!(next,1)
             c ≤ length(items) || break
-            test_heads!(found[c], ws, prob, items[c]..., hrows, opts, At)
+            test_heads!(found[c], ws, prob, items[c]..., hrows, opts, At, never_active)
             Threads.atomic_add!(nCR, length(found[c]))
         end
     end
@@ -244,16 +253,28 @@ function stagewise_explicit(qp, Θ, prob::MPLDP, Θn, stage_ids; opts=Settings()
     var_stages, con_stages = get_stages(qp.A, stage_ids)
     N = maximum(var_stages)
     (N == 1 || !isempty(prob.eq_ids) || any(==(0),con_stages)) && return nothing
+    # The number of heads explodes if a stage has too many variables and constraints
+    nheads(k) = (nc = count(==(k),con_stages); sum(prod((nc-i+1)/i for i in 1:j; init=1.0) for j in 0:min(nc,count(==(k),var_stages))))
+    any(k -> nheads(k) > 1e5, 1:N) && return nothing
 
     zlb, zub = fill(-1e30,n), fill(1e30,n)
     for (j,u) in slack_bounds(qp, Θ, (c,rows) -> lifted_lp(c,qp,Θ,rows,zlb,zub))
         zlb[j], zub[j] = 0.0, min(u,1e30)
     end
 
+    # Constraints that are inactive for all feasible (θ,z) cannot be part of an optimal active set
+    never_active = map(1:m) do i
+        a = [qp.B[i,:]; -qp.A[i,:]]/norm(qp.A[i,:])
+        lifted_lp(a,qp,Θ,1:m,zlb,zub) + qp.b[i]/norm(qp.A[i,:]) > 1e-5
+    end
+
     # Only the active sets are needed from the tails. Moreover, low-dimensional regions should be kept.
+    # Such regions can be bounded by almost parallel half planes, which requires a low sing_tol. A primal_tol that is
+    # too high results in many empty regions being kept, while one that is too low might discard low-dimensional ones.
     opts_tail = deepcopy(opts)
     opts_tail.verbose, opts_tail.lowdim_tol = 0, 0.0
     opts_tail.store_regions, opts_tail.store_points = false, false
+    opts_tail.daqp_settings = merge(opts.daqp_settings, Dict(:sing_tol=>1e-18, :primal_tol=>1e-7))
 
     ASs, CRs = [(Int[],Int[])], CriticalRegion[] # (active set, constraints that can be degenerate)
     nLPs = nExplored = 0
@@ -272,7 +293,8 @@ function stagewise_explicit(qp, Θ, prob::MPLDP, Θn, stage_ids; opts=Settings()
         pos = zeros(Int,m); pos[rows] = 1:length(rows)
         Jh = findall(==(k),var_stages[J])
         tails = extend_tails([(pos[AS],pos[rs]) for (AS,rs) in ASs], length(Jh))
-        CRs, found, info = solve_stage(probk, Θk, A, tails, pos[findall(==(k),con_stages)], Jh, optsk, tlimit; is_last=k==1)
+        hrows = pos[findall(i -> con_stages[i] == k && !never_active[i], 1:m)]
+        CRs, found, info = solve_stage(probk, Θk, A, tails, hrows, Jh, never_active[rows], optsk, tlimit; is_last=k==1)
         nLPs += info.nLPs; nExplored += info.nExplored
         ASs = [(rows[AS],rows[rs]) for (AS,rs) in found]
         opts.verbose > 0 && println("Stage $k: $(length(ASs)) active sets ($(size(Θk.A,1)) parameters)")

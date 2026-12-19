@@ -874,6 +874,12 @@ end
         @test as_set(sol) == as_set(sol_ref)
     end
 
+    # Two masses connected with springs, which results in very thin regions in the tail problems
+    Ac = [0.0 0 1 0; 0 0 0 1; -2 1 -0.2 0; 1 -2 0 -0.2]
+    M = exp(0.2*[Ac [0;0;1;0]; zeros(1,5)])
+    mpQP, Θ = condensed_mpc(M[1:4,1:4],M[1:4,5:5],5;xmax=1.0), (lb=-ones(4), ub=ones(4))
+    @test as_set(solve(mpQP,Θ)[1]) == as_set(solve(mpQP[(:H,:f,:F,:A,:b,:B)],Θ)[1])
+
     mpQP, Θ = condensed_mpc(A1,B1,6;xmax=3.0), (lb=[-3.0,1.0], ub=[3.0,1.0]) # fixed parameter
     @test as_set(solve(mpQP,Θ)[1]) == as_set(solve(mpQP[(:H,:f,:F,:A,:b,:B)],Θ)[1])
     Θ = (lb=fill(-3.0,2), ub=fill(3.0,2))
