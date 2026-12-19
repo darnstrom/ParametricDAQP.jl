@@ -140,21 +140,44 @@ function isoptimal(as,ws,prob,opts)
     uint2as(as,ws)
     ws.nAS > prob.n  && return nothing,true,false # LICQ trivially broken
 
-    # Compute λ and μ 
-    up, down = compute_λ_and_μ(ws,prob,opts)
+    # Compute λ
+    up, down = compute_λ(ws,prob,opts)
     (up || down) && return nothing,up,down # Degeneracy
+    # Most candidates can be discarded based on λ alone, without computing μ and solving an LP
+    is_box_infeasible(ws,ws.m0+1:ws.m0+ws.nAS) && return nothing,false,false
+    compute_μ(ws,prob)
+    is_box_infeasible(ws,ws.m0+ws.nAS+1:ws.m0+length(ws.AS)) && return nothing,false,false
 
+    region = extract_if_feasible(ws,prob,opts)
+    isnothing(region) && return nothing,false,false
+    return something(region),true,ws.nAS ≤ prob.n
+end
+
+# The critical region given by the λ and μ that are stored in the workspace. Returns nothing if it is empty,
+# and Some(nothing) if it is nonempty but discarded (low-dimensional or low rank)
+function extract_if_feasible(ws,prob,opts)
     # Reset feasibility workspace
     reset_workspace(ws) 
     # Solve primal+dual feasibility problem 
-    normalize_model(ws;eps_zero=opts.eps_zero) || return nothing,false,false;
-
+    normalize_model(ws;eps_zero=opts.eps_zero) || return nothing
     ws.nLPs+=1
-    if isfeasible(ws.DAQP_workspace, ws.m, 0)
-        return extract_CR(ws,prob),true,ws.nAS ≤ prob.n
-    else
-        return nothing,false,false
+    return isfeasible(ws.DAQP_workspace, ws.m, 0) ? Some(extract_CR(ws,prob)) : nothing
+end
+
+# Is one of the constraints a'θ ≤ b in ids violated for all -1 ≤ θ ≤ 1?
+function is_box_infeasible(ws,ids;tol=1e-6)
+    ws.has_box || return false
+    nth = size(ws.Ath,1)
+    @inbounds for i in ids
+        j = i-ws.m0
+        j ≤ ws.nAS && ws.is_equality[ws.intAS[j]] && continue
+        n1, n2 = 0.0, 0.0
+        for l in 1:nth
+            n1 += abs(ws.Ath[l,i]); n2 += abs2(ws.Ath[l,i])
+        end
+        -n1 > ws.bth[i] + tol*sqrt(n2) + 1e-12 && return true
     end
+    return false
 end
 
 function normalize_model(ws;eps_zero=1e-12)
@@ -195,8 +218,8 @@ function normalize_model(ws;eps_zero=1e-12)
     ws.m=length(ws.AS)+ws.m0;
     return true
 end
-## Compute slacks 
-function compute_λ_and_μ(ws,prob::Union{MPLDP,MPVI},opts)
+## Compute multipliers and slacks
+function compute_λ(ws,prob::Union{MPLDP,MPVI},opts)
     if(prob isa MPVI)
         luF = lu!(prob.AHinvA[ws.AS, ws.AS]', opts.pivot ? RowMaximum() : NoPivot(), check=false)
         !issuccess(luF) && return true, false # LICQ broken -> explore up, do not explore down
@@ -240,7 +263,13 @@ function compute_λ_and_μ(ws,prob::Union{MPLDP,MPVI},opts)
     λC = @view ws.bth[ws.m0+1:ws.m0+ws.nAS]
     λTH .= @view prob.d[1:end-1,ASpiv]; rdiv!(rdiv!(λTH, U), L)
     λC .= -@view prob.d[end,ASpiv]; rdiv!(rdiv!(λC',U),L)
-    # Compute μ
+    return false,false
+end
+
+function compute_μ(ws,prob::Union{MPLDP,MPVI})
+    AS = ws.intAS
+    λTH = @view ws.Ath[:,ws.m0+1:ws.m0+ws.nAS]
+    λC = @view ws.bth[ws.m0+1:ws.m0+ws.nAS]
     μTH = @view ws.Ath[:,ws.m0+ws.nAS+1:end]
     μC = @view ws.bth[ws.m0+ws.nAS+1:end]
 
@@ -253,10 +282,11 @@ function compute_λ_and_μ(ws,prob::Union{MPLDP,MPVI},opts)
 
     μTH .= @view prob.d[1:end-1,IS]; mul!(μTH,λTH,AHinvA_AI,1,-1)
     μC .=  @view prob.d[end,IS]; mul!(μC',λC',AHinvA_AI,1,1)
-    return false, false
+    return
 end
 
-function compute_λ_and_μ(ws,prob::MPQP,opts)
+compute_μ(ws,prob::MPQP) = nothing # (μ is computed together with λ)
+function compute_λ(ws,prob::MPQP,opts)
     ws.nAS < prob.rank_defficiency && return false,true  # Trivially degenerate
 
     Q,R = qr(prob.A[ws.AS,:]')

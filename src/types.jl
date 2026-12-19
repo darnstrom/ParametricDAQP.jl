@@ -147,6 +147,7 @@ mutable struct Workspace{T<:Integer}
     intAS::Vector{Int}
     submatrix_buffer::Vector{Float64}
     is_equality::Vector{Bool}
+    has_box::Bool # -1 ≤ θ ≤ 1 for all parameters
 end
 
 struct Solution
