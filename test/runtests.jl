@@ -485,6 +485,93 @@ end
     end
 end
 
+@testset "Grouping of feedbacks" begin
+    # Copies on different sides of a grid line (multiple of tol) are the same feedback
+    Zs = [[1.0 0.5; 0.0 2.0], [0.3 0.5; 0.0 2.0], [1.0-1e-12 0.5+1e-12; -1e-12 2.0], [1.0+1e-12 0.5-1e-12; 1e-12 2.0]]
+    fbs,ids = ParametricDAQP.get_feedbacks([(z=z,) for z in Zs])
+    @test ids == [1,2,1,1]
+    @test fbs == Zs[1:2]
+    # Same sum, but different feedbacks
+    _,ids = ParametricDAQP.get_feedbacks([(z=[1.0 2.0],), (z=[2.0 1.0],)])
+    @test ids == [1,2]
+end
+
+@testset "Grouping of halfplanes" begin
+    reg(facets...) = (Ath=hcat([f[1:2] for f in facets]...), bth=[f[3] for f in facets])
+    # Copies that only differ by sign and rounding errors (also around zero) are the same halfplane
+    CRs = [reg([0.0,1.0,0.5]), reg([-1e-13,-1.0,-0.5+1e-13]), reg([1e-13,1.0-1e-13,0.5-1e-13])]
+    hps,reg2hp = ParametricDAQP.get_halfplanes(CRs)
+    @test size(hps,2) == 1
+    @test [r[1] for r in reg2hp] == [1,-1,1]
+    # Halfplanes that are close, but different, are kept apart
+    hps,reg2hp = ParametricDAQP.get_halfplanes([reg([0.6,0.8,0.512345]), reg([-0.6,-0.8,-0.512347])])
+    @test size(hps,2) == 2
+    # Bounds on the parameters are not included
+    hps,reg2hp = ParametricDAQP.get_halfplanes([reg([1.0,0.0,1.0],[0.6,0.8,0.5],[1e-13,-1.0,1.0-1e-13])])
+    @test size(hps,2) == 1
+end
+
+@testset "Thin sets" begin
+    # {θ : |a'θ - b| ≤ w} for nearly parallel constraints is nonempty iff w ≥ 0
+    ws = ParametricDAQP.setup_daqp_workspace(4,50)
+    all_correct = true
+    for k in 1:500, w in (1e-7,1e-6,-1e-7,-1e-6)
+        a = normalize(randn(4)); θ = rand(4).-0.5
+        R = randn(4,5); R ./= norm.(eachcol(R))'
+        ws.A[:,1] = a;  ws.b[1] = a'*θ+w
+        ws.A[:,2] = -a; ws.b[2] = -a'*θ+w
+        ws.A[:,3:7] = R; ws.b[3:7] = R'*θ .+ 0.1
+        all_correct &= ParametricDAQP.is_nonempty(ws,7) == (w > 0)
+    end
+    @test all_correct
+    ParametricDAQP.DAQPBase.free_c_workspace(ws.p)
+end
+
+@testset "BST certification" begin
+    # Random mpQP
+    n,m,nth = 6,10,3
+    mpQP,Θ = generate_mpQP(n,m,nth)
+    sol,info = ParametricDAQP.mpsolve(mpQP,Θ;opts=Dict(:verbose=>0))
+    bst = ParametricDAQP.build_tree(sol;verbose=0)
+    cert = ParametricDAQP.certify_tree(bst,sol;verbose=0)
+    @test cert.certified
+    # A tree with swapped feedbacks should not be certified
+    fbs = copy(bst.feedbacks); fbs[1],fbs[2] = fbs[2],fbs[1]
+    bad = ParametricDAQP.BinarySearchTree(bst.halfplanes,fbs,bst.hp_list,bst.children,bst.depth,bst.duals,bst.clipping)
+    @test !ParametricDAQP.certify_tree(bad,sol;verbose=0).certified
+
+    # Triple integrator: close halfplanes, and copies of halfplanes that are close to the coordinate planes
+    dt,N,nx = 0.2,10,3
+    A,B = [1 dt dt^2/2; 0 1 dt; 0 0 1], [dt^3/6; dt^2/2; dt]
+    Φ = vcat([A^k for k in 1:N]...)
+    Γ = zeros(nx*N,N)
+    for i in 1:N, j in 1:i
+        Γ[(i-1)*nx+1:i*nx,j] = A^(i-j)*B
+    end
+    H = Γ'*Γ+0.1*I(N)
+    mpQP = (H=(H+H')/2, f=zeros(N), F=Γ'*Φ, A=[I(N);-I(N);Γ;-Γ], b=[ones(2N);4*ones(2*nx*N)],
+            B=[zeros(2N,nx);-Φ;Φ], out_inds=[1])
+    Θ = (ub=3*ones(nx), lb=-3*ones(nx))
+    sol,_ = ParametricDAQP.mpsolve(mpQP,Θ;opts=Dict(:verbose=>0))
+    # Exact trees, and approximate trees (smaller, with an error that is below max_error)
+    for clipping in (false,true)
+        bst = ParametricDAQP.build_tree(sol;verbose=0,clipping)
+        @test ParametricDAQP.certify_tree(bst,sol;verbose=0).certified
+        @test isempty(bst.clipping) == !clipping
+        bst_approx = ParametricDAQP.build_tree(sol;verbose=0,clipping,max_error=0.01)
+        cert = ParametricDAQP.certify_tree(bst_approx,sol;verbose=0,tol=0.01+1e-6)
+        @test cert.certified
+        @test cert.max_error > 1e-6
+        @test length(bst_approx.hp_list) < length(bst.hp_list)
+        N = length(bst_approx.hp_list) # All feedbacks are used
+        @test sort(unique(c-N for c in bst_approx.children if c > N)) == 1:length(bst_approx.feedbacks)
+    end
+
+    # With certify=true, build_tree warns if the tree is not certified (here: an impossible feedback tolerance)
+    @test_logs (:warn,r"does not give the correct solution") match_mode=:any ParametricDAQP.build_tree(sol;verbose=0,clipping=false,fb_tol=0.3,certify=true)
+    @test_logs ParametricDAQP.build_tree(sol;verbose=0,clipping=false,certify=true)
+end
+
 @testset "Folding of BST" begin
     # The subtree A = (hp 2 -> feedbacks 1/2) appears under the root and under node (hp 3), and should be shared:
     #   root (hp 1) -> A, (hp 3 -> A, feedback 3)

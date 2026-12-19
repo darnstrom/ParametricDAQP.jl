@@ -10,6 +10,7 @@ include("preprocess.jl")
 include("mpsolve.jl")
 include("plot.jl")
 include("tree.jl")
+include("treecert.jl")
 include("codegen.jl")
 include("io.jl")
 

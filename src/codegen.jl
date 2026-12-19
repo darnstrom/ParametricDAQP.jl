@@ -10,9 +10,9 @@ function write_array(f,A,name,type)
 end
 
 function codegen(sol::Solution;dir="codegen",fname="pdaqp", float_type="float", c_float_store=float_type, int_type=nothing,
-        max_reals=1e12, dual = false, clipping=false,
+        max_reals=1e12, dual = false, clipping=:auto, max_error=0.0, n_candidates=20, certify=false,
         store_transpose=false, store_offset=false)
-    bst = build_tree(sol;max_reals,dual,clipping);
+    bst = build_tree(sol;max_reals,dual,clipping,max_error,n_candidates,certify);
     isnothing(bst) && return -1
     codegen(bst;dir,fname,float_type,int_type,c_float_store,store_transpose,store_offset)
     return 1
