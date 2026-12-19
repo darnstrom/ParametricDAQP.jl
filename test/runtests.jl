@@ -152,6 +152,12 @@ end
     opts.verbose=1;
     opts.store_points=true
     sol,info = ParametricDAQP.mpsolve(mpQP,Θ;opts);
+    # The solution is max(1,θ/2) for θ ≤ 3 (where the multipliers are constant for θ ≤ 2)
+    CRs = ParametricDAQP.get_critical_regions(sol)
+    for θ in (1.2,1.8,2.5)
+        cr = CRs[findfirst(cr -> all(cr.Ath'*[θ] .≤ cr.bth), CRs)]
+        @test cr.z'*[θ;1] ≈ fill(max(1,θ/2),2)
+    end
 end
 
 @testset "Basic SISO Example from Bemporad et al. 2002" begin
