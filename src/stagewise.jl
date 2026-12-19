@@ -107,8 +107,9 @@ function tail_problem(qp, Θ, J, P, rows, zlb, zub)
     return tail, (lb=lb-δ, ub=ub+δ)
 end
 
-# Sets with at most nmax constraints from rows (the rows that enter at the stage)
-function head_sets(A, rows, nmax)
+# Sets with at most nmax linearly independent rows of A
+function head_sets(A, nmax)
+    rows = axes(A,1)
     heads, current = [Int[]], [Int[]]
     for k in 1:min(nmax,length(rows))
         current = [[s;i] for s in current for i in rows if isempty(s) || i > s[end]]
@@ -118,106 +119,44 @@ function head_sets(A, rows, nmax)
     return heads
 end
 
-# Can a'θ + b ≤ 0 hold for some -1 ≤ θ ≤ 1? (where y = [a;b])
-@inline function possibly_nonpositive(y, nth; tol=1e-6)
-    n1, n2 = 0.0, 0.0
-    @inbounds for l in 1:nth
-        n1 += abs(y[l]); n2 += abs2(y[l])
-    end
-    return y[nth+1] - n1 ≤ tol*sqrt(n2) + 1e-12
-end
-
-# In-place solution of S X = Y for a positive definite S (with few rows). Returns false if S is singular
-function solve_posdef!(S, Y, n; tol=1e-14)
-    @inbounds for k in 1:n
+# X ← X/S for a small positive definite S (BLAS calls for many small matrices scale poorly with threads).
+# Returns false if S is singular
+function solve_posdef!(X, S; tol=1e-14)
+    for k in axes(S,1)
         S[k,k] > tol || return false
-        for i in k+1:n
-            l = S[i,k]/S[k,k]
-            for j in k+1:n; S[i,j] -= l*S[k,j]; end
-            for j in axes(Y,2); Y[i,j] -= l*Y[k,j]; end
+        for j in axes(S,1)
+            j == k && continue
+            c = S[k,j]/S[k,k]
+            @views S[:,j] .-= c.*S[:,k]
+            @views X[:,j] .-= c.*X[:,k]
         end
     end
-    @inbounds for k in n:-1:1, j in axes(Y,2)
-        for i in k+1:n; Y[k,j] -= S[k,i]*Y[i,j]; end
-        Y[k,j] /= S[k,k]
-    end
+    X ./= view(S,diagind(S))'
     return true
 end
 
-# Find the heads h for which the active set AS = tail ∪ h is optimal in a region, and store these regions in ws.F.
-# The constraints that each of these can be degenerate with are also found (unless At is empty), see touching_rows
-# With K = AHinvA, the multipliers are -Y[θ;1] with Y = K[AS,AS]⁻¹d[AS], and the slacks are (d-K[:,AS]Y)[θ;1].
-# These are computed for h = ∅, and are then updated for each h through the Schur complement S.
-function test_heads!(found, ws, prob::MPLDP, tail, heads, hrows, opts, At)
-    nth, nt, m = prob.n_theta, length(tail), length(prob.norm_factors)
-    K, d = prob.AHinvA, prob.d
-    C = cholesky(K[tail,tail], check=false)
-    (!issuccess(C) || any(C.U[i,i] < 1e-7 for i in 1:nt)) && return # LICQ is violated
-    Kh, Kth = view(K,:,hrows), K[tail,hrows]
-    Y0, KinvK = C\permutedims(d[:,tail]), C\Kth
-    S, dh = K[hrows,hrows] - Kth'*KinvK, d[:,hrows] - Y0'*Kth
-    G = slack0 = zeros(0,0) # (only computed if needed for the slacks)
-
-    nhmax = maximum(length,heads; init=0)
-    Sh, Yh, y = zeros(nhmax,nhmax), zeros(nhmax,nth+1), zeros(nth+1)
+# Find the heads h for which the active set tail ∪ h is optimal in a region. These regions are stored in ws.F, and the
+# active sets in found, together with the constraints that they can be degenerate with (if At is given).
+# The tail is only factorized once, and its multipliers are updated for each h to discard most candidates directly.
+function test_heads!(found, ws, prob, tail, heads, hrows, opts, At)
+    K, d, nth = prob.AHinvA, prob.d, prob.n_theta
+    C = cholesky(Symmetric(K[tail,tail]), check=false)
+    issuccess(C) || return # LICQ is violated
+    KinvK, Λ0 = C\K[tail,hrows], d[:,tail]/C # (the multipliers are -Λ'[θ;1])
+    S, dh = K[hrows,hrows] - K[hrows,tail]*KinvK, d[:,hrows] - d[:,tail]*KinvK
+    can_be_optimal(Λ) = !any(i -> is_box_infeasible(Λ,i,-Λ[end,i];nth), axes(Λ,2))
     for h in heads
-        nh = length(h)
-        nt+nh ≤ prob.n || continue
-        @inbounds for j in 1:nh
-            for i in 1:nh; Sh[i,j] = S[h[i],h[j]]; end
-            for l in 1:nth+1; Yh[j,l] = dh[l,h[j]]; end
-        end
-        solve_posdef!(Sh,Yh,nh) || continue # LICQ is violated
-        all(possibly_nonpositive(view(Yh,i,:),nth) for i in 1:nh) || continue
+        Λh = dh[:,h]
+        solve_posdef!(Λh,S[h,h]) && can_be_optimal(Λh) || continue
+        can_be_optimal(Λ0 - Λh*KinvK[:,h]') || continue
 
-        # Setup active set (sorted)
-        AS = sort!([tail; hrows[h]])
-        ws.AS .= false; ws.AS[AS] .= true
+        ws.AS .= false; ws.AS[tail] .= true; ws.AS[hrows[h]] .= true
         ws.IS .= .!ws.AS
-        ws.nAS, ws.intAS = nt+nh, AS
-        # λ
-        is_possible = true
-        for i in 1:nt+nh
-            if i ≤ nt
-                @inbounds for l in 1:nth+1
-                    y[l] = Y0[i,l]
-                    for j in 1:nh; y[l] -= KinvK[i,h[j]]*Yh[j,l]; end
-                end
-                row = tail[i]
-            else
-                y .= view(Yh,i-nt,:)
-                row = hrows[h[i-nt]]
-            end
-            (is_possible = possibly_nonpositive(y,nth)) || break
-            k = ws.m0 + searchsortedfirst(AS,row)
-            @inbounds for l in 1:nth; ws.Ath[l,k] = y[l]; end
-            ws.bth[k] = -y[nth+1]
-        end
-        is_possible || continue
-        # μ
-        if isempty(G)
-            Kt = K[:,tail]
-            G, slack0 = Kh .- Kt*KinvK, d - (Kt*Y0)'
-        end
-        k = ws.m0+ws.nAS
-        for i in 1:m
-            ws.AS[i] && continue
-            k += 1
-            @inbounds for l in 1:nth+1
-                y[l] = slack0[l,i]
-                for j in 1:nh; y[l] -= G[i,h[j]]*Yh[j,l]; end
-            end
-            n1, n2 = 0.0, 0.0 # (slack ≥ 0)
-            @inbounds for l in 1:nth; ws.Ath[l,k] = -y[l]; n1 += abs(y[l]); n2 += abs2(y[l]); end
-            ws.bth[k] = y[nth+1]
-            (is_possible = y[nth+1] + n1 ≥ -1e-6*sqrt(n2) - 1e-12) || break
-        end
-        is_possible || continue
-
-        region = extract_if_feasible(ws, prob, opts)
-        (isnothing(region) || isnothing(something(region))) && continue
-        push!(ws.F, something(region))
-        push!(found, (AS, isempty(At) ? Int[] : touching_rows(ws, At)))
+        ws.nAS = length(tail)+length(h)
+        region = first(isoptimal(ws,prob,opts))
+        isnothing(region) && continue
+        push!(ws.F, region)
+        push!(found, (copy(ws.intAS), isnothing(At) ? Int[] : touching_rows(ws, At)))
     end
 end
 
@@ -271,30 +210,28 @@ end
 
 # Find the optimal active sets that are given by tails (from the previous tail problem) ∪ heads, where the heads
 # contain constraints in hrows, and Jh are the variables that are added compared with the previous problem
-function solve_stage(prob::MPLDP, Θ, A, tails, hrows, Jh, opts, tlimit; is_last=false)
-    m, nt = length(prob.norm_factors), Threads.nthreads()
-    wss = [setup_workspace(Θ, m; opts) for _ in 1:nt]
-    pool = Channel{Int}(nt); foreach(i->put!(pool,i), 1:nt)
-    heads = head_sets(A[hrows,Jh], 1:length(hrows), length(Jh))
-    At = is_last ? zeros(0,0) : permutedims(A ./ [norm(a) for a in eachrow(A)]) # (normalized rows)
-
+function solve_stage(prob, Θ, A, tails, hrows, Jh, opts, tlimit; is_last=false)
+    heads = head_sets(A[hrows,Jh], length(Jh))
+    At = is_last ? nothing : permutedims(A ./ norm.(eachrow(A))) # (normalized rows)
     # LICQ requires that (number of added constraints) + length(head) ≤ length(Jh)
     items = [(tail, view(heads,1:searchsortedlast(length.(heads),length(Jh)-n))) for (tail,n) in tails]
+
     found = [Tuple{Vector{Int},Vector{Int}}[] for _ in items]
-    status, nCR = Threads.Atomic{Int}(0), Threads.Atomic{Int}(0) # (0: OK, 1: time limit, 2: region limit)
-    Threads.@threads for c in eachindex(items)
-        time_ns() > tlimit && (status[] = 1)
-        is_last && nCR[] > opts.region_limit && (status[] = 2)
-        status[] > 0 && continue
-        w = take!(pool)
-        test_heads!(found[c], wss[w], prob, items[c]..., hrows, opts, At)
-        Threads.atomic_add!(nCR, length(found[c]))
-        put!(pool, w)
+    wss = [setup_workspace(Θ, size(A,1); opts) for _ in 1:Threads.nthreads()]
+    next, nCR = Threads.Atomic{Int}(1), Threads.Atomic{Int}(0)
+    Threads.@threads for ws in wss
+        while time_ns() ≤ tlimit && !(is_last && nCR[] > opts.region_limit)
+            c = Threads.atomic_add!(next,1)
+            c ≤ length(items) || break
+            test_heads!(found[c], ws, prob, items[c]..., hrows, opts, At)
+            Threads.atomic_add!(nCR, length(found[c]))
+        end
     end
+    status = next[] > length(items) ? :Solved : time_ns() > tlimit ? :TimeLimitReached : :RegionLimitReached
 
     CRs, nLPs = reduce(vcat, [ws.F for ws in wss]), sum(ws.nLPs for ws in wss)
     foreach(ws -> DAQPBase.free_c_workspace(ws.DAQP_workspace), wss)
-    return CRs, reduce(vcat,found), (nLPs=nLPs, nExplored=sum(length(hs) for (_,hs) in items), status=(:Solved,:TimeLimitReached,:RegionLimitReached)[status[]+1])
+    return CRs, reduce(vcat,found), (nLPs=nLPs, nExplored=sum(length(hs) for (_,hs) in items), status=status)
 end
 
 # Returns nothing if the stage-wise exploration is not applicable

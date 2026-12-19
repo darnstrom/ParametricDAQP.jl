@@ -878,6 +878,7 @@ end
     @test as_set(solve(mpQP,Θ)[1]) == as_set(solve(mpQP[(:H,:f,:F,:A,:b,:B)],Θ)[1])
     Θ = (lb=fill(-3.0,2), ub=fill(3.0,2))
     @test solve(mpQP,Θ;time_limit=0)[2].status == :TimeLimitReached
-    @test solve(mpQP,Θ;region_limit=5)[2].status == :RegionLimitReached
+    Θ4 = (lb=fill(-3.0,4), ub=fill(3.0,4))
+    @test solve(condensed_mpc(A2,B2,3;xmax=4.0),Θ4;region_limit=5)[2].status == :RegionLimitReached
     @test_throws ArgumentError solve(merge(mpQP,(stage_ids=[1,2],)),Θ)
 end

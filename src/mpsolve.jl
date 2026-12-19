@@ -149,46 +149,43 @@ end
 function isoptimal(as,ws,prob,opts)
     # Extract AS and IS for current candidate
     uint2as(as,ws)
+    return isoptimal(ws,prob,opts)
+end
+function isoptimal(ws,prob,opts)
     ws.nAS > prob.n  && return nothing,true,false # LICQ trivially broken
 
-    # Compute λ
+    # Compute λ and μ (most candidates can be discarded directly based on λ)
     up, down = compute_λ(ws,prob,opts)
     (up || down) && return nothing,up,down # Degeneracy
-    # Most candidates can be discarded based on λ alone, without computing μ and solving an LP
     is_box_infeasible(ws,ws.m0+1:ws.m0+ws.nAS) && return nothing,false,false
     compute_μ(ws,prob)
     is_box_infeasible(ws,ws.m0+ws.nAS+1:ws.m0+length(ws.AS)) && return nothing,false,false
 
-    region = extract_if_feasible(ws,prob,opts)
-    isnothing(region) && return nothing,false,false
-    return something(region),true,ws.nAS ≤ prob.n
-end
-
-# The critical region given by the λ and μ that are stored in the workspace. Returns nothing if it is empty,
-# and Some(nothing) if it is nonempty but discarded (low-dimensional or low rank)
-function extract_if_feasible(ws,prob,opts)
     # Reset feasibility workspace
     reset_workspace(ws) 
     # Solve primal+dual feasibility problem 
-    normalize_model(ws;eps_zero=opts.eps_zero) || return nothing
+    normalize_model(ws;eps_zero=opts.eps_zero) || return nothing,false,false;
+
     ws.nLPs+=1
-    return isfeasible(ws.DAQP_workspace, ws.m, 0) ? Some(extract_CR(ws,prob)) : nothing
+    if isfeasible(ws.DAQP_workspace, ws.m, 0)
+        return extract_CR(ws,prob),true,ws.nAS ≤ prob.n
+    else
+        return nothing,false,false
+    end
 end
 
-# Is one of the constraints a'θ ≤ b in ids violated for all -1 ≤ θ ≤ 1?
-function is_box_infeasible(ws,ids;tol=1e-6)
-    ws.has_box || return false
-    nth = size(ws.Ath,1)
-    @inbounds for i in ids
-        j = i-ws.m0
-        j ≤ ws.nAS && ws.is_equality[ws.intAS[j]] && continue
-        n1, n2 = 0.0, 0.0
-        for l in 1:nth
-            n1 += abs(ws.Ath[l,i]); n2 += abs2(ws.Ath[l,i])
-        end
-        -n1 > ws.bth[i] + tol*sqrt(n2) + 1e-12 && return true
+# Is a'θ ≤ b violated for all -1 ≤ θ ≤ 1?
+function is_box_infeasible(A::AbstractMatrix,i,b;tol=1e-6,nth=size(A,1)) # (a = A[1:nth,i])
+    n1, n2 = 0.0, 0.0
+    @inbounds for l in 1:nth
+        n1 += abs(A[l,i]); n2 += abs2(A[l,i])
     end
-    return false
+    return b + n1 < -tol*sqrt(n2) - 1e-12
+end
+function is_box_infeasible(ws::Workspace,ids)
+    ws.has_box || return false
+    is_free(i) = i ≤ ws.m0+ws.nAS && ws.is_equality[ws.intAS[i-ws.m0]] # (multipliers for equality constraints)
+    return any(i -> !is_free(i) && is_box_infeasible(ws.Ath,i,ws.bth[i]), ids)
 end
 
 function normalize_model(ws;eps_zero=1e-12)
