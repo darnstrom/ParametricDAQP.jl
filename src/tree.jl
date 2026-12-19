@@ -160,12 +160,12 @@ end
 #   - the bounding box of the region (infeasible, with a margin since the box is computed by LPs),
 #   - the Chebyshev center of the region, the point stored in the region, or a point found by an
 #     LP for the parent node (feasible).
-# (Infeasibility is otherwise only concluded by an LP for the case at hand: reusing infeasibility
-# from the classification of the full regions inside branches propagates LP inaccuracies.)
+#   - the classification of the full regions, if given in full_class=(nregs,pregs) (infeasible: a set that
+#     is proven to be empty remains empty when branches are added).
 # The regions are classified in parallel, with one workspace in wss per thread.
 function classify_regions(CRs,hps, reg2hp, wss; reg_ids = nothing, hp_ids = nothing, branches = nothing, verbose=1,
         boxes = nothing, witnesses = nothing, collect_witnesses = false,
-        min_parallel_work = 5000)
+        full_class = nothing, min_parallel_work = 5000)
     wss isa AbstractVector || (wss = [wss])
     eps_gap=1e-8+1e-12
     reg_ids = isnothing(reg_ids) ?  (1:length(CRs)) : findall(reg_ids)
@@ -192,7 +192,7 @@ function classify_regions(CRs,hps, reg2hp, wss; reg_ids = nothing, hp_ids = noth
     if nw == 1
         for i in reg_ids
             classify_region!(nmat,pmat,i,wss[1],CRs,hps,reg2hp,hp_ids,nbr,branches,boxes,eps_gap,
-                             witnesses,wn,wp,pos[i])
+                             witnesses,wn,wp,pos[i],full_class)
             next!(prog)
         end
     else
@@ -202,7 +202,7 @@ function classify_regions(CRs,hps, reg2hp, wss; reg_ids = nothing, hp_ids = noth
             k = take!(pool)
             for i in chunk
                 classify_region!(nmat,pmat,i,wss[k],CRs,hps,reg2hp,hp_ids,nbr,branches,boxes,eps_gap,
-                                 witnesses,wn,wp,pos[i])
+                                 witnesses,wn,wp,pos[i],full_class)
                 next!(prog)
             end
             put!(pool,k)
@@ -219,7 +219,7 @@ function classify_regions(CRs,hps, reg2hp, wss; reg_ids = nothing, hp_ids = noth
 end
 
 function classify_region!(nmat,pmat,i,ws,CRs,hps,reg2hp,hp_ids,nbr,branches,boxes,eps_gap,
-                          witnesses=nothing,wn=nothing,wp=nothing,k=0)
+                          witnesses=nothing,wn=nothing,wp=nothing,k=0,full_class=nothing)
     box_tol = 1e-6
     nth = size(hps,1)-1
     mi = length(CRs[i].bth)
@@ -251,7 +251,10 @@ function classify_region!(nmat,pmat,i,ws,CRs,hps,reg2hp,hp_ids,nbr,branches,boxe
 
         # Cases that are infeasible
         neg_possible, pos_possible = true, true
-        if !isnothing(boxes)
+        if !isnothing(full_class) && hj ≤ length(full_class[1]) # (cuts are not classified beforehand)
+            neg_possible, pos_possible = full_class[1][hj][i], full_class[2][hj][i]
+        end
+        if !isnothing(boxes) && (neg_possible || pos_possible)
             lo,hi = boxes.boxes[i]
             amax, amin = 0.0, 0.0
             for d in 1:nth
@@ -340,7 +343,7 @@ function get_split(CRs,hps,reg2hp,reg_ids,pregs,nregs,branches,criterions,ws,hp_
     no_wits = (Dict{Int,Vector{Float64}}(), Dict{Int,Vector{Float64}}())
     if forced > 0 # Split with a given halfplane
         nr,pr,wits = classify_regions(CRs,hps,reg2hp,ws;reg_ids,hp_ids=[forced],branches,verbose=0,
-                                      boxes, witnesses, collect_witnesses=true)
+                                      boxes, witnesses, collect_witnesses=true, full_class=(nregs,pregs))
         wneg = Dict(i => wits.wn[:,1,wits.pos[i]] for i in findall(nr[1]) if !isnan(wits.wn[1,1,wits.pos[i]]))
         wpos = Dict(i => wits.wp[:,1,wits.pos[i]] for i in findall(pr[1]) if !isnan(wits.wp[1,1,wits.pos[i]]))
         return forced, (nr[1],pr[1]), (wneg,wpos)
@@ -368,7 +371,7 @@ function get_split(CRs,hps,reg2hp,reg_ids,pregs,nregs,branches,criterions,ws,hp_
     end
     if length(branches) > 0 && min_val > 1# Compute the actual split
         nr,pr,wits = classify_regions(CRs,hps,reg2hp,ws;reg_ids,hp_ids,branches,verbose=0,
-                                      boxes, witnesses, collect_witnesses=true)
+                                      boxes, witnesses, collect_witnesses=true, full_class=(nregs,pregs))
         splits = tuple.(nr,pr)
         cls_hp_ids = hp_ids
         for c in criterions
@@ -713,6 +716,12 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
         end
         return 0, nothing
     end
+    # compatible_feedback for the child on a given side (1: above, 2: below) of the split of a node
+    function check_leaf(split, branches, side)
+        hp_id, regs, wits = split
+        (isempty(hp_id) || length(get_fbid(regs[side])) ≤ 1) && return 0, nothing
+        return compatible_feedback(regs[side], branches ∪ [(hp_id, side == 1 ? -1 : 1)], wits[side])
+    end
     # Start exploration
     hp_list, jump_list = Int[0],Int[0]
     depth = 0
@@ -738,7 +747,13 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
                 put!(pool,k)
             end
         end
-        for ((reg_ids, branches, self_id, _), split) in zip(batch, splits)
+        # Check in parallel if one feedback can be used for all regions in the new nodes
+        leaf_checks = Matrix{Any}(undef,2,length(batch))
+        Threads.@threads :dynamic for k in eachindex(leaf_checks)
+            side, b = mod1(k,2), cld(k,2)
+            leaf_checks[k] = check_leaf(splits[b], batch[b][2], side)
+        end
+        for (b, ((reg_ids, branches, self_id, _), split)) in enumerate(zip(batch, splits))
             hp_id, (new_nregs, new_pregs), (wneg, wpos) = split
             depth = max(depth,length(branches))
             verbose >= 2 && length(U) % 50 == 0 && print_tree_build(U,jump_list,depth)
@@ -759,7 +774,7 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
             push!(jump_list,0,0)
 
             # Spawn new nodes
-            for (new_regs,new_regs_comp,next, hp_sign, wits) in [(new_nregs,new_pregs,next_id,-1,wneg), (new_pregs,new_nregs,next_id+1,1,wpos)]
+            for (side,(new_regs,new_regs_comp,next, hp_sign, wits)) in enumerate([(new_nregs,new_pregs,next_id,-1,wneg), (new_pregs,new_nregs,next_id+1,1,wpos)])
                 fb_cands = get_fbid(new_regs)
                 if length(fb_cands) == 0
                     @debug "Empty region -> Defaulting to leaf node"
@@ -773,7 +788,7 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
                     hp_list[next] = first(fb_cands)
                 else
                     new_branches = branches ∪ [(hp_id,hp_sign)]
-                    fid, cut = compatible_feedback(new_regs,new_branches,wits)
+                    fid, cut = leaf_checks[side,b]
                     if fid > 0
                         jump_list[next] = 0 # pointing at root node -> leaf
                         hp_list[next] = fid
