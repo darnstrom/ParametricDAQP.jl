@@ -169,7 +169,7 @@ function normalize_model(ws;eps_zero=1e-12)
             continue
         end
         norm_factor = norm(view(ws.Ath,:,i),2);
-        ws.norm_factors[j] = norm_factor
+        ws.norm_factors[j] = norm_factor>eps_zero ? norm_factor : 1.0 # (constant multipliers are not normalized)
         if(norm_factor>eps_zero)
             rdiv!(view(ws.Ath,:,i),norm_factor)
             ws.bth[i]/=norm_factor
