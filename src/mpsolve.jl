@@ -1,5 +1,8 @@
 ## mpsolve 
 # Compute the explicit solution to multi-parameteric QP
+# If mpQP contains stage_ids (the stage of each constraint), the explicit solution is built stage by stage,
+# which is often much faster for MPC problems. For MPC, the stage of a constraint should be the last control
+# move that it depends on. (Other stage_ids give the same solution, but less efficiently.)
 function mpsolve(mpQP,Θ;opts=nothing, AS0 = nothing)
     opts = Settings(opts)
     # Hande bounds 
@@ -26,6 +29,7 @@ function mpsolve(mpQP,Θ;opts=nothing, AS0 = nothing)
 
     # Setup parametric problem and normalize
     prob =  setup_mpp(mpQP; fix_ids, fix_vals)
+    Θ0 = Θ
     prob, Θ, tf = normalize_parameters(prob,Θ)
     if(isnothing(prob)) # Θ makes the problem trivially infeasible
         @warn "The parameter region of interest is empty"
@@ -47,6 +51,13 @@ function mpsolve(mpQP,Θ;opts=nothing, AS0 = nothing)
             info = (solve_time = 0, nCR = 0, nLPs = 0, nExplored = 0, status=:Solved)
         end
         return Solution(prob,F,tf.scaling,tf.center,opts,info.status), info
+    end
+
+    # Exploit the stages of the constraints, if given
+    if(isnothing(AS0) && hasproperty(mpQP,:stage_ids) && !isnothing(mpQP.stage_ids) &&
+       hasproperty(mpQP,:b) && prob isa MPLDP)
+        sol = stagewise_explicit(get_qp(mpQP,Θ0,fix_ids,fix_vals)..., prob, Θ, mpQP.stage_ids; opts)
+        isnothing(sol) || return Solution(prob,sol[1],tf.scaling,tf.center,opts,sol[2].status), sol[2]
     end
 
     # Compute AS0 and start

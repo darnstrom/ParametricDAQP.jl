@@ -839,3 +839,45 @@ end
     x, fval, exitflag, info = DAQPBase.avi(H, f, A, b)
     @test(norm(x - [0; 1]) <= tol * 10)
 end
+
+@testset "Stage-wise exploration (stage_ids)" begin
+    as_set(sol) = Set(sort(Vector{Int}(cr.AS)) for cr in sol.CRs)
+    solve(mpQP,Θ;kwargs...) = ParametricDAQP.mpsolve(mpQP,Θ;opts=Dict(:verbose=>0,kwargs...))
+    # Condensed MPC with |u| ≤ 1 and |x| ≤ xmax (softened with a shared slack variable if soft = true).
+    # The constraints are not ordered by stage
+    function condensed_mpc(A,B,N;xmax,soft=false)
+        nx,nu = size(B)
+        Φ = reduce(vcat,[A^k for k in 1:N])
+        Γ = reduce(vcat,[reduce(hcat,[k ≥ j ? A^(k-j)*B : zeros(nx,nu) for j in 1:N]) for k in 1:N])
+        H, F = Γ'*Γ+0.1*I(nu*N), Γ'*Φ
+        G = [I(nu*N); Γ]; E = [zeros(nu*N,nx); Φ]; b = [ones(nu*N); fill(xmax,nx*N)]
+        A, b, B = [G;-G], [b;b], [-E;E]
+        stage_ids = repeat([repeat(1:N,inner=nu); repeat(1:N,inner=nx)],2)
+        if soft
+            A = [A -repeat([zeros(nu*N);ones(nx*N)],2)]
+            H, F = cat(H,1e4,dims=(1,2)), [F;zeros(1,nx)]
+        end
+        return (H=H, f=zeros(size(H,1)), F=Matrix(F), A=A, b=b, B=B, stage_ids=stage_ids)
+    end
+    A1, B1 = [1.0 1; 0 1], [0.5; 1.0;;]
+    A2, B2 = [1.0 0.1 0 0; -0.2 0.9 0.1 0.05; 0 0 1 0.1; 0.1 0.05 -0.2 0.9], [0 0; 0.1 0; 0 0; 0 0.1]
+    for (mpQP,nth) in [(condensed_mpc(A1,B1,6;xmax=3.0),2), (condensed_mpc(A1,B1,4;xmax=3.0,soft=true),2),
+                       (condensed_mpc(A2,B2,3;xmax=4.0),4)] # (the last has degenerate tails)
+        Θ = (lb=fill(-3.0,nth), ub=fill(3.0,nth))
+        sol_ref,_ = solve(mpQP[(:H,:f,:F,:A,:b,:B)],Θ)
+        sol,info = solve(mpQP,Θ)
+        @test info.status == :Solved
+        @test length(sol.CRs) == length(sol_ref.CRs)
+        @test as_set(sol) == as_set(sol_ref)
+        # The stage ids only affect the efficiency
+        sol,_ = solve(merge(mpQP,(stage_ids=rand(1:3,length(mpQP.b)),)),Θ)
+        @test as_set(sol) == as_set(sol_ref)
+    end
+
+    mpQP, Θ = condensed_mpc(A1,B1,6;xmax=3.0), (lb=[-3.0,1.0], ub=[3.0,1.0]) # fixed parameter
+    @test as_set(solve(mpQP,Θ)[1]) == as_set(solve(mpQP[(:H,:f,:F,:A,:b,:B)],Θ)[1])
+    Θ = (lb=fill(-3.0,2), ub=fill(3.0,2))
+    @test solve(mpQP,Θ;time_limit=0)[2].status == :TimeLimitReached
+    @test solve(mpQP,Θ;region_limit=5)[2].status == :RegionLimitReached
+    @test_throws ArgumentError solve(merge(mpQP,(stage_ids=[1,2],)),Θ)
+end
