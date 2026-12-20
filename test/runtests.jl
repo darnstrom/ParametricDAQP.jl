@@ -771,21 +771,6 @@ end
 end
 
 @testset "Compressed BST in generated code" begin
-    # Maximum matching between nodes and children, compared with brute force
-    function max_matching(ch,i=1,taken=Int[])
-        N = length(ch)÷2
-        i > N && return 0
-        return maximum([max_matching(ch,i+1,taken);
-                        [1+max_matching(ch,i+1,[taken;c]) for c in ch[2i-1:2i] if c <= N && !(c in taken)]])
-    end
-    for _ in 1:200
-        N = rand(1:7)
-        ch = reduce(vcat,[(a = rand(i+1:N+3); [a, rand(setdiff(i+1:N+3,a))]) for i in 1:N])
-        succ = ParametricDAQP.match_children(ch)
-        firsts = [ch[2i-2+succ[i]] for i in 1:N if succ[i] > 0]
-        @test allunique(firsts) && all(firsts .<= N) && length(firsts) == max_matching(ch)
-    end
-
     # Evaluate the generated code in the points given by the columns of X
     function evaluate_c(bst,X,::Type{T};kwargs...) where {T}
         srcdir = tempname()

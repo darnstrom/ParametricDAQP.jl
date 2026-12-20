@@ -59,50 +59,17 @@ function neighboring_feedbacks(hp_ids, reg2hp, fb_ids)
     return [[(f,g) for f in sides[h][1] for g in sides[h][2] if f != g] for h in hp_ids]
 end
 
-# For each internal node: 1/2 if children[2i-1]/children[2i] can be stored directly after the node, otherwise 0.
-# A node can only be stored directly after one of its parents => maximum matching between nodes and children.
-# Since nodes have at most two children, it is optimal to first match children that only have one available parent.
-function match_children(children)
-    N = length(children)÷2
-    parents = [Int[] for _ in 1:N]
-    for i in 1:N, c in children[2i-1:2i]
-        c <= N && push!(parents[c],i)
-    end
-    succ, matched, navail = zeros(Int,N), falses(N), length.(parents)
-    queue, next = findall(==(1),navail), 1
-    while true
-        if !isempty(queue)
-            c = pop!(queue)
-        else
-            while next <= N && (matched[next] || navail[next] == 0)
-                next += 1
-            end
-            next > N && break
-            c = next
-        end
-        (matched[c] || navail[c] == 0) && continue
-        p = parents[c][findfirst(i->succ[i] == 0,parents[c])]
-        succ[p] = children[2p-1] == c ? 1 : 2
-        matched[c] = true
-        for s in children[2p-1:2p] # p is no longer available for its other child
-            (s > N || s == c) && continue
-            navail[s] -= 1
-            navail[s] == 1 && !matched[s] && push!(queue,s)
-        end
-    end
-    return succ
-end
-
 # Store the tree as a sequence of integers, where a node is given by [4*halfplane+s, children...] (zero indexed), with
 #   s = 0: the child above the halfplane is directly after the node, s = 1: the child below the halfplane is
 #   s = 2: both children are given (first above, then below)
 # A child is the position of a node, or (number of integers in the sequence) + feedback for leaves.
 function tree_sequence(hp_list, children)
+    # Greedily choose which child to store after each node (a node can only be stored after one of its parents)
     N = length(hp_list)
-    succ = match_children(children)
-    has_pred = falses(N)
+    succ, has_pred = zeros(Int,N), falses(N)
     for i in 1:N
-        succ[i] > 0 && (has_pred[children[2i-2+succ[i]]] = true)
+        s = findfirst(c -> c <= N && !has_pred[c], children[2i-1:2i])
+        isnothing(s) || (succ[i] = s; has_pred[children[2i-2+s]] = true)
     end
     # The root has no parent => it starts the first chain
     order, pos, len = Int[], zeros(Int,N), 0
