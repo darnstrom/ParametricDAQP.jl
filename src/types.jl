@@ -106,6 +106,7 @@ Base.@kwdef mutable struct Settings
     pivot::Bool = false
     postcheck_rank::Bool = true
     lowdim_tol::Float64 = 1e-12
+    use_symmetry::Bool = true # Only compute half of the solution if it is symmetric (requires stage_ids)
     daqp_settings = Dict{Symbol,Any}()
 end
 
@@ -157,4 +158,6 @@ struct Solution
     translation::Vector{Float64}
     settings::Settings
     status::Symbol
+    symmetric::Bool # Does the solution only change sign when the (centered) parameter does? See symmetry.jl
 end
+Solution(problem,CRs,scaling,translation,settings,status) = Solution(problem,CRs,scaling,translation,settings,status,false)

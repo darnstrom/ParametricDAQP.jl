@@ -9,9 +9,13 @@ struct BinarySearchTree
     clipping::Matrix{Float64}
     hp_laws::Matrix{Int}  # Halfplane h: law hp_laws[1,h] ≤ law hp_laws[2,h] (0 if not given by laws, see compress.jl)
     hp_amps::Vector{Float64} # Sensitivity to rounding errors in the laws when halfplanes are given by hp_laws
+    mirror_id::Int           # If k = mirror_id > 0, the tree is for θₖ ≥ center[k], and z(θ) = 2out_center - z(2center-θ)
+    center::Vector{Float64}
+    out_center::Vector{Float64}
 end
-BinarySearchTree(hps,fbs,hp_list,children,depth,duals,clipping) =
-    BinarySearchTree(hps,fbs,hp_list,children,depth,duals,clipping,zeros(Int,2,size(hps,2)),fill(Inf,size(hps,2)))
+BinarySearchTree(hps,fbs,hp_list,children,depth,duals,clipping,
+                 hp_laws=zeros(Int,2,size(hps,2)), hp_amps=fill(Inf,size(hps,2))) =
+    BinarySearchTree(hps,fbs,hp_list,children,depth,duals,clipping,hp_laws,hp_amps,0,zeros(0),zeros(0))
 
 # Collect the unique halfplanes a'θ ≤ b that are facets of the regions. reg2hp[i][h] is the sign with which
 # halfplane h appears in region i. Two facets give the same halfplane if [a;b] are equal up to sign and tol.
@@ -505,10 +509,16 @@ units of the outputs) from the solution. This can reduce the number of nodes sig
 
 With `certify=true`, the error of the tree is certified with [`certify_tree`](@ref), and a
 warning is given if the tree does not give the solution in `sol` (up to `max_error`).
+
+If the solution only changes sign when the parameter does, which is common for MPC, the tree only has to contain half
+of the parameters, and other parameters are mirrored online. With `symmetry=:auto` (default), this is done if the
+symmetry is relative to θ = 0 and z = 0. With `symmetry=true`, it is also done if the symmetry is relative to another
+point. (Changing the feedbacks of the tree afterwards, e.g., by adding Kθ to the outputs, is then not supported.)
+Symmetry is not used if `dual=true`.
 """
 function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals=1e12,
         dual=false, clipping=:auto, balancing_level=0, hp_tol=1e-8, fb_tol=1e-5,
-        certify=false, max_error=0.0, n_candidates=20)
+        certify=false, max_error=0.0, n_candidates=20, symmetry=:auto)
     if sol.status != :Solved
         verbose > 0 && @warn "Cannot build binary search tree. Solution status: $(sol.status)"
         return nothing
@@ -524,14 +534,16 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
     end
     verbose > 0 && @info "Building binary search tree"
 
-    CRs = sol.CRs
+    # Only consider half of the parameters if the solution is symmetric
+    CRs, mirror_id, center, out_center = mirror_reduction(sol, dual ? false : symmetry; verbose)
     lims = clipping ? sol.problem.out_lims : zeros(0,2)
 
     if(length(CRs) == 1) # Single region => can directly return
         zlims = clipping ? sol.problem.out_lims : zeros(0,2)
         dim = size(CRs[1].Ath, 1) + 1
         fb = denormalize(CRs[1].z,sol.scaling,sol.translation)
-        return BinarySearchTree(zeros(0,dim),[fb],Int[],Int[],0,Matrix{Float64}[], zlims)
+        return BinarySearchTree(zeros(dim,0),[fb],Int[],Int[],0,Matrix{Float64}[],zlims,
+                                zeros(Int,2,0),zeros(0),mirror_id,center,out_center)
     end
     # Get halfplanes and feedbacks
     hps,reg2hp = get_halfplanes(CRs;tol=hp_tol)
@@ -762,7 +774,8 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
     foreach(w->DAQPBase.free_c_workspace(w.p), ws)
 
     zlims = clipping ? sol.problem.out_lims : zeros(0,2)
-    bst = BinarySearchTree(hps,fbs,hp_list,children,depth, fbs_dual, zlims, hp_laws, hp_amps)
+    bst = BinarySearchTree(hps,fbs,hp_list,children,depth, fbs_dual, zlims, hp_laws, hp_amps,
+                           mirror_id, center, out_center)
     if certify
         cert = certify_tree(bst, sol; tol=max_error+1e-6, verbose=0)
         cert.certified || @warn "The binary search tree does not give the correct solution everywhere" cert.max_error cert.worst
@@ -771,6 +784,9 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
 end
 
 function evaluate(bst::BinarySearchTree,θ)
+    k = bst.mirror_id
+    is_mirrored = k > 0 && θ[k] < bst.center[k]
+    is_mirrored && (θ = 2*bst.center-θ)
     N = length(bst.hp_list)
     id =  1 # start in root note
     while id <= N
@@ -783,5 +799,5 @@ function evaluate(bst::BinarySearchTree,θ)
     if(!isempty(bst.clipping))
         z = clamp.(z,bst.clipping[:,1],bst.clipping[:,2])
     end
-    return z
+    return is_mirrored ? 2*bst.out_center-z : z
 end

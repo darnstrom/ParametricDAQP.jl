@@ -18,11 +18,15 @@ With `compress=true`, halfplanes are, when possible, given by the difference bet
 and one child of each node is, when possible, stored directly after the node. This requires less memory, but
 gives slightly larger rounding errors close to the halfplanes. With `compress=:auto` (default), this is done
 if it reduces the total memory.
+
+With `symmetry=:auto` (default), symmetries are used to get a smaller tree (see [`build_tree`](@ref)), unless
+`store_offset=true` (since the offset is then for the feedback of the mirrored parameter).
 """
 function codegen(sol::Solution;dir="codegen",fname="pdaqp", float_type="float", c_float_store=float_type, int_type=nothing,
         max_reals=1e12, dual = false, clipping=:auto, max_error=0.0, n_candidates=20, certify=false,
-        store_transpose=false, store_offset=false, compress=:auto)
-    bst = build_tree(sol;max_reals,dual,clipping,max_error,n_candidates,certify);
+        store_transpose=false, store_offset=false, compress=:auto, symmetry=:auto)
+    symmetry == :auto && (symmetry = sol.symmetric && !store_offset)
+    bst = build_tree(sol;max_reals,dual,clipping,max_error,n_candidates,certify,symmetry);
     isnothing(bst) && return -1
     codegen(bst;dir,fname,float_type,int_type,c_float_store,store_transpose,store_offset,compress)
     return 1
@@ -95,13 +99,16 @@ function codegen(bst::BinarySearchTree; dir="codegen",fname="pdaqp", float_type=
         write_array(fsrc,data.sequence,fname*"_tree","c_int")
     end
 
+    mirror = mirror_code(fname,bst)
+    write(fsrc,mirror.data)
+
     clip_call = isempty(bst.clipping) ? "val" : "$(fname)_clip(val,$(fname)_out_min[i],$(fname)_out_max[i])"
     clip_call_t = isempty(bst.clipping) ? "solution[i]" : "$(fname)_clip(solution[i],$(fname)_out_min[i],$(fname)_out_max[i])"
     src_code = """void $(fname)_evaluate(c_float* parameter, $eval_sol_args){
         int i,j,disp;
         int id,hp,below;
         c_float val;
-        id = 0;
+$(mirror.parameter)        id = 0;
 $(search_code(fname,data))
         // Leaf node reached -> evaluate affine function
         id -= $(isempty(data.sequence) ? n_nodes : length(data.sequence));
@@ -112,7 +119,7 @@ $(search_code(fname,data))
             val += $(fname)_feedbacks[disp++];
             solution[i] = $clip_call;
         }
-    """
+$(mirror.solution)    """
     if store_offset
         src_code *= """    $(fname)_feedback_offset = id*($(uppercase(fname))_N_PARAMETER+1)*$(uppercase(fname))_N_SOLUTION;
         """
@@ -175,6 +182,33 @@ int main(){
 }
           """)
     close(fex)
+end
+
+# C code for mirroring the parameter and the solution, if the tree only contains half of the parameters
+function mirror_code(fname,bst)
+    k = bst.mirror_id-1
+    k < 0 && return (data="", parameter="", solution="")
+    nth, nz = uppercase(fname).*("_N_PARAMETER","_N_SOLUTION")
+    is_centered = iszero(bst.center) && iszero(bst.out_center)
+    array(name,x) = "c_float $(fname)_$name[$(length(x))] = {$(join("(c_float)".*string.(2*x),", "))};\n"
+    data = is_centered ? "" : array("mirror_parameter",bst.center)*array("mirror_solution",bst.out_center)
+    offset(name) = is_centered ? "" : "$(fname)_mirror_$name[i]"
+    limit = is_centered ? "parameter[$k] < 0" : "2*parameter[$k] < $(fname)_mirror_parameter[$k]"
+    return (;data, parameter="""
+        // The tree only contains half of the parameters -> mirror the others
+        c_float mirrored[$nth];
+        const int is_mirrored = $limit;
+        if(is_mirrored){
+            for(i=0; i < $nth; i++)
+                mirrored[i] = $(offset("parameter"))-parameter[i];
+            parameter = mirrored;
+        }
+""", solution="""
+        if(is_mirrored){
+            for(i=0; i < $nz; i++)
+                solution[i] = $(offset("solution"))-solution[i];
+        }
+""")
 end
 
 # C code for finding the leaf that contains the parameter (see tree_data for the content of data)
