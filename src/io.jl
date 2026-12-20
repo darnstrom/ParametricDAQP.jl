@@ -46,6 +46,7 @@ function Base.show(io::IO, tree::BinarySearchTree)
     println(io, "# of Integers:    $(length(tree.hp_list)+length(tree.children))")
     println(io, "# of Feedbacks:   $(length(tree.feedbacks))")
     println(io, "# of Half-planes: $(size(tree.halfplanes,2))")
+    tree.mirror_id > 0 && println(io, "Symmetric:        θ[$(tree.mirror_id)] < $(tree.center[tree.mirror_id]) is mirrored")
 
     println("================================")
 end

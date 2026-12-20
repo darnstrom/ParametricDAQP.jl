@@ -39,6 +39,9 @@ function mpsolve(mpQP,Θ;opts=nothing, AS0 = nothing)
         F,info = CriticalRegion[], (solve_time = 0, nCR = 0, nLPs = 0, nExplored = 0, used_stages = false, status=:EmptyParameterRegion)
     end
 
+    mirror = mirrored_constraints(prob,Θ)
+    symmetric = !isnothing(mirror)
+
     # Unconstrained case
     if(length(prob.norm_factors) == 0)
         if prob isa MPQP # unconstrained + singular => unbounded
@@ -53,19 +56,19 @@ function mpsolve(mpQP,Θ;opts=nothing, AS0 = nothing)
             F = CriticalRegion[CriticalRegion(Int[],A,b,prob.HinvF,zeros(nth+1,0),zeros(nth))]
             info = (solve_time = 0, nCR = 0, nLPs = 0, nExplored = 0, used_stages = false, status=:Solved)
         end
-        return Solution(prob,F,tf.scaling,tf.center,opts,info.status), info
+        return Solution(prob,F,tf.scaling,tf.center,opts,info.status,symmetric), info
     end
 
     # Exploit the stages of the constraints, if given
     stagewise = nothing
     if(isnothing(AS0) && hasproperty(mpQP,:b) && prob isa MPLDP)
         if(hasproperty(mpQP,:stage_ids) && !isnothing(mpQP.stage_ids))
-            sol = stagewise_explicit(get_qp(mpQP,Θ0,fix_ids,fix_vals)..., prob, Θ, mpQP.stage_ids; opts)
-            isnothing(sol) || return Solution(prob,sol[1],tf.scaling,tf.center,opts,sol[2].status), sol[2]
+            sol = stagewise_explicit(get_qp(mpQP,Θ0,fix_ids,fix_vals)..., prob, Θ, mpQP.stage_ids; opts, mirror)
+            isnothing(sol) || return Solution(prob,sol[1],tf.scaling,tf.center,opts,sol[2].status,symmetric), sol[2]
         elseif(opts.detect_stages && isempty(prob.eq_ids))
             stage_ids, is_nested = detect_stages(mpQP.A)
             if(is_nested && maximum(stage_ids) > 1) # (used in mpdaqp_explicit if the problem is not small)
-                stagewise = (;limits...)->stagewise_explicit(get_qp(mpQP,Θ0,fix_ids,fix_vals)..., prob, Θ, stage_ids; opts, limits...)
+                stagewise = (;limits...)->stagewise_explicit(get_qp(mpQP,Θ0,fix_ids,fix_vals)..., prob, Θ, stage_ids; opts, mirror, limits...)
             end
         end
     end
@@ -79,7 +82,7 @@ function mpsolve(mpQP,Θ;opts=nothing, AS0 = nothing)
     else # Where the magic happens
         F,info = mpdaqp_explicit(prob,Θ,AS0;opts,stagewise)
     end
-    return Solution(prob,F,tf.scaling,tf.center,opts,info.status), info
+    return Solution(prob,F,tf.scaling,tf.center,opts,info.status,symmetric), info
 end
 ## Method based on combinatorial adjacency 
 # stagewise (optional) is a function that solves the same problem stage by stage, within given limits. This is normally faster

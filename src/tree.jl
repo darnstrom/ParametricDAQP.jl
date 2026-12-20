@@ -7,7 +7,15 @@ struct BinarySearchTree
     depth::Int
     duals::Vector{Matrix{Float64}}
     clipping::Matrix{Float64}
+    hp_laws::Matrix{Int}  # Halfplane h: law hp_laws[1,h] ≤ law hp_laws[2,h] (0 if not given by laws, see compress.jl)
+    hp_amps::Vector{Float64} # Sensitivity to rounding errors in the laws when halfplanes are given by hp_laws
+    mirror_id::Int           # If k = mirror_id > 0, the tree is for θₖ ≥ center[k], and z(θ) = 2out_center - z(2center-θ)
+    center::Vector{Float64}
+    out_center::Vector{Float64}
 end
+BinarySearchTree(hps,fbs,hp_list,children,depth,duals,clipping,
+                 hp_laws=zeros(Int,2,size(hps,2)), hp_amps=fill(Inf,size(hps,2))) =
+    BinarySearchTree(hps,fbs,hp_list,children,depth,duals,clipping,hp_laws,hp_amps,0,zeros(0),zeros(0))
 
 # Collect the unique halfplanes a'θ ≤ b that are facets of the regions. reg2hp[i][h] is the sign with which
 # halfplane h appears in region i. Two facets give the same halfplane if [a;b] are equal up to sign and tol.
@@ -325,6 +333,13 @@ function solve_lp(c, A, b)
     return x, exitflag
 end
 
+# Center and radius of the largest ball in {θ : A'θ ≤ b} (where the columns of A have norm 1)
+function largest_ball(A, b)
+    nth = size(A,1)
+    x,exitflag = solve_lp([zeros(nth);-1.0], [[A; ones(1,size(A,2))] [zeros(nth);1.0]], [b; 1.0])
+    return exitflag == 1 ? (x[1:nth], x[end]) : (fill(NaN,nth), -Inf)
+end
+
 # Is c'θ ≥ t for all θ in {θ : A1'θ ≤ b1, A2'θ ≤ b2}, which is contained in -1 ≤ θ ≤ 1?
 # Equivalent to comparing the minimum from solve_lp with t, but it is often enough to use a known point in the
 # set (if given), or to check if {θ : c'θ ≤ t} intersects the set (in the workspace ws, which is much cheaper
@@ -494,10 +509,16 @@ units of the outputs) from the solution. This can reduce the number of nodes sig
 
 With `certify=true`, the error of the tree is certified with [`certify_tree`](@ref), and a
 warning is given if the tree does not give the solution in `sol` (up to `max_error`).
+
+If the solution only changes sign when the parameter does, which is common for MPC, the tree only has to contain half
+of the parameters, and other parameters are mirrored online. With `symmetry=:auto` (default), this is done if the
+symmetry is relative to θ = 0 and z = 0. With `symmetry=true`, it is also done if the symmetry is relative to another
+point. (Changing the feedbacks of the tree afterwards, e.g., by adding Kθ to the outputs, is then not supported.)
+Symmetry is not used if `dual=true`.
 """
 function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals=1e12,
         dual=false, clipping=:auto, balancing_level=0, hp_tol=1e-8, fb_tol=1e-5,
-        certify=false, max_error=0.0, n_candidates=20)
+        certify=false, max_error=0.0, n_candidates=20, symmetry=:auto)
     if sol.status != :Solved
         verbose > 0 && @warn "Cannot build binary search tree. Solution status: $(sol.status)"
         return nothing
@@ -513,14 +534,16 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
     end
     verbose > 0 && @info "Building binary search tree"
 
-    CRs = sol.CRs
+    # Only consider half of the parameters if the solution is symmetric
+    CRs, mirror_id, center, out_center = mirror_reduction(sol, dual ? false : symmetry; verbose)
     lims = clipping ? sol.problem.out_lims : zeros(0,2)
 
     if(length(CRs) == 1) # Single region => can directly return
         zlims = clipping ? sol.problem.out_lims : zeros(0,2)
         dim = size(CRs[1].Ath, 1) + 1
         fb = denormalize(CRs[1].z,sol.scaling,sol.translation)
-        return BinarySearchTree(zeros(0,dim),[fb],Int[],Int[],0,Matrix{Float64}[], zlims)
+        return BinarySearchTree(zeros(dim,0),[fb],Int[],Int[],0,Matrix{Float64}[],zlims,
+                                zeros(Int,2,0),zeros(0),mirror_id,center,out_center)
     end
     # Get halfplanes and feedbacks
     hps,reg2hp = get_halfplanes(CRs;tol=hp_tol)
@@ -675,7 +698,12 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
             verbose >= 2 && length(U) % 50 == 0 && print_tree_build(U,jump_list,depth)
             if isempty(hp_id) # Should never happen, but might due to numerics
                 jump_list[self_id] = 0 # pointing at root node -> leaf
-                hp_list[self_id] = first(get_fbid(reg_ids))
+                # Regions can overlap slightly => use the one that covers most of the cell
+                Ac = reduce(hcat,[sgn*hps[1:end-1,h] for (h,sgn) in branches]; init=zeros(size(hps,1)-1,0))
+                bc = Float64[sgn*hps[end,h] for (h,sgn) in branches]
+                ids_left = findall(reg_ids)
+                radii = [last(largest_ball([Ac CRs[i].Ath], [bc; CRs[i].bth])) for i in ids_left]
+                hp_list[self_id] = fb_ids[ids_left[argmax(radii)]]
                 @debug "Superfluous branch -> might be due to bad numerics"
                 continue
             end
@@ -720,15 +748,20 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
     hp_list,children,root = fold_tree(hp_list,jump_list)
     isempty(hp_list) && (fbs = fbs[[root]]) # Root is a leaf
     # Remove superfluous HPs
+    hp_fbs = neighboring_feedbacks(sort(unique(hp_list)), reg2hp, fb_ids)
     hps,hp_list= remove_redundant_hps(hp_list,hps)
     # Remove feedbacks that are not used in any leaf
+    all_fbs, fb_map = fbs, collect(1:length(fbs))
     if !dual && !isempty(hp_list)
         N = length(hp_list)
         used = sort(unique(c-N for c in children if c > N))
         old2new = Dict(fid => k for (k,fid) in enumerate(used))
         children = [c > N ? N+old2new[c-N] : c for c in children]
         fbs = fbs[used]
+        fb_map = [get(old2new,fid,0) for fid in 1:length(all_fbs)]
     end
+    # Halfplanes that are given by the difference between two control laws
+    hp_laws, hp_amps = find_law_pairs(hps, hp_fbs, all_fbs, fb_map, fbs, lims)
 
     # Denormalize
     hps = denormalize(hps,sol.scaling,sol.translation;hps=true)
@@ -741,7 +774,8 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
     foreach(w->DAQPBase.free_c_workspace(w.p), ws)
 
     zlims = clipping ? sol.problem.out_lims : zeros(0,2)
-    bst = BinarySearchTree(hps,fbs,hp_list,children,depth, fbs_dual, zlims)
+    bst = BinarySearchTree(hps,fbs,hp_list,children,depth, fbs_dual, zlims, hp_laws, hp_amps,
+                           mirror_id, center, out_center)
     if certify
         cert = certify_tree(bst, sol; tol=max_error+1e-6, verbose=0)
         cert.certified || @warn "The binary search tree does not give the correct solution everywhere" cert.max_error cert.worst
@@ -750,6 +784,9 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
 end
 
 function evaluate(bst::BinarySearchTree,θ)
+    k = bst.mirror_id
+    is_mirrored = k > 0 && θ[k] < bst.center[k]
+    is_mirrored && (θ = 2*bst.center-θ)
     N = length(bst.hp_list)
     id =  1 # start in root note
     while id <= N
@@ -762,5 +799,5 @@ function evaluate(bst::BinarySearchTree,θ)
     if(!isempty(bst.clipping))
         z = clamp.(z,bst.clipping[:,1],bst.clipping[:,2])
     end
-    return z
+    return is_mirrored ? 2*bst.out_center-z : z
 end

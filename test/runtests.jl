@@ -637,6 +637,15 @@ end
         @test sort(unique(c-N for c in bst_approx.children if c > N)) == 1:length(bst_approx.feedbacks)
     end
 
+    # Two connected masses: some nodes contain regions that cannot be separated by the halfplanes
+    # (since some regions in the solution overlap in sets with a radius of about 1e-7)
+    E = exp(0.3*[0 0 1 0 0 0; 0 0 0 1 0 0; -2 1 -0.2 0 1 0; 1 -2 0 -0.2 0 1; zeros(2,6)])
+    sol2,_ = ParametricDAQP.mpsolve(generate_mpc(E[1:4,1:4],E[1:4,5:6],4,1.0),(lb=-ones(4),ub=ones(4));opts=Dict(:verbose=>0))
+    for clipping in (false,true)
+        bst = ParametricDAQP.build_tree(sol2;verbose=0,clipping)
+        @test ParametricDAQP.certify_tree(bst,sol2;verbose=0,eps=1e-6).certified
+    end
+
     # With certify=true, build_tree warns if the tree is not certified (here: an impossible feedback tolerance)
     @test_logs (:warn,r"does not give the correct solution") match_mode=:any ParametricDAQP.build_tree(sol;verbose=0,clipping=false,fb_tol=0.3,certify=true)
     @test_logs ParametricDAQP.build_tree(sol;verbose=0,clipping=false,certify=true)
@@ -758,6 +767,80 @@ end
     if(!isnothing(Sys.which("gcc")))
         testlib = "tree_test."* Base.Libc.Libdl.dlext
         run(Cmd(`gcc -lm -fPIC -O3 -msse3 -xc -shared -o $testlib pdaqp.c`; dir=srcdir))
+    end
+end
+
+@testset "Compressed BST in generated code" begin
+    # Evaluate the generated code in the points given by the columns of X
+    function evaluate_c(bst,X,::Type{T};kwargs...) where {T}
+        srcdir = tempname()
+        ParametricDAQP.codegen(bst;dir=srcdir,float_type=(T == Float32 ? "float" : "double"),kwargs...)
+        testlib = "tree_test."* Base.Libc.Libdl.dlext
+        run(Cmd(`gcc -fPIC -O3 -shared -o $testlib pdaqp.c`; dir=srcdir))
+        z, λ = zeros(T,size(bst.feedbacks[1],2)), zeros(T,isempty(bst.duals) ? 0 : size(bst.duals[1],2))
+        lib = Base.Libc.Libdl.dlopen(joinpath(srcdir,testlib))
+        f = Base.Libc.Libdl.dlsym(lib,:pdaqp_evaluate)
+        out = map(eachcol(X)) do x
+            isempty(λ) ? ccall(f,Cvoid,(Ptr{T},Ptr{T}),T.(x),z) : ccall(f,Cvoid,(Ptr{T},Ptr{T},Ptr{T}),T.(x),z,λ)
+            [z;λ]
+        end
+        Base.Libc.Libdl.dlclose(lib)
+        return reduce(hcat,out), read(joinpath(srcdir,"pdaqp.c"),String)
+    end
+    # A problem for which the facet-to-facet property does not hold (with several outputs) and an MPC problem
+    f2f = (H=diagm(ones(3)), f=zeros(3,1), F=zeros(3,2), b=-ones(6), B=[1.0 0; -1 0; 0 -1; 0 1;1 0; -1 0],
+           A=[1 0 -1; -1 0 -1; 0 1 -1; 0 -1 -1; 3/4 16/25 -1; -3/4 -16/25 -1])
+    N, Ad, Bd = 4, [1.0 1; 0 1], [0.5;1.0]
+    Φ = reduce(vcat,[Ad^k for k in 1:N])
+    Γ = reduce(vcat,[reduce(hcat,[k >= j ? Ad^(k-j)*Bd : zeros(2) for j in 1:N]) for k in 1:N])
+    mpc = (H=Γ'*Γ+0.1*I(N), f=zeros(N), F=Γ'*Φ, A=[I(N);-I(N);Γ;-Γ], b=[ones(2N);3*ones(4N)],
+           B=[zeros(2N,2);-Φ;Φ])
+    for (mpQP,lim) in ((f2f,1.5),(mpc,3.0)), dual in (false,true), clipping in (dual ? (false,) : (false,true))
+        mpQP === f2f && clipping && continue
+        (mpQP === mpc && !dual) && (mpQP = (;mpQP...,out_inds=[1]))
+        sol,_ = ParametricDAQP.mpsolve(mpQP,(lb=-lim*ones(2),ub=lim*ones(2));
+                                       opts=Dict(:verbose=>0,:lowdim_tol=>1e-9,:store_dual=>dual))
+        bst = ParametricDAQP.build_tree(sol;verbose=0,clipping,dual)
+        @test size(bst.hp_laws) == (2,size(bst.halfplanes,2))
+        mpQP === f2f && @test all(>(0),bst.hp_laws)
+        @test any(>(0),bst.hp_laws)
+        # The laws give the same halfplanes
+        for h in findall(>(0),bst.hp_laws[1,:])
+            li,lj = [ParametricDAQP.get_law(i,bst.feedbacks,bst.clipping) for i in bst.hp_laws[:,h]]
+            d, hp = li-lj, bst.halfplanes[:,h].*[ones(2);-1]
+            @test norm(d/norm(d)-hp/norm(hp)) < 1e-7
+        end
+        if !isnothing(Sys.which("gcc"))
+            # Random points in the interior of the regions (the leaf is ambiguous on the halfplanes)
+            X = filter(θ->any(all(cr.Ath'*θ .<= cr.bth.-1e-4) for cr in sol.CRs), [2*rand(2).-1 for _ in 1:1000])
+            X = reduce(hcat,[θ./sol.scaling+sol.translation for θ in X])
+            zref = reduce(hcat,[ParametricDAQP.evaluate(bst,x) for x in eachcol(X)])
+            for (T,tol) in ((Float32,1e-4),(Float64,1e-8))
+                out_ref,_ = evaluate_c(bst,X,T;compress=false)
+                out,src = evaluate_c(bst,X,T;compress=true,store_transpose=true,store_offset=true)
+                @test occursin("pdaqp_tree",src) && occursin("pdaqp_hp_laws",src)
+                @test norm(out[1:size(zref,1),:]-zref,Inf) < tol
+                @test norm(out-out_ref,Inf) < tol
+            end
+            # Halfplanes are always stored for types with unknown precision
+            out,src = evaluate_c(bst,X,Float64;compress=true,c_float_store="long double")
+            @test !occursin("pdaqp_hp_laws",src) && occursin("pdaqp_tree",src)
+            @test norm(out[1:size(zref,1),:]-zref,Inf) < 1e-8
+        end
+    end
+
+    # Compression is not used for small trees by default
+    small = ParametricDAQP.BinarySearchTree(reshape([1.0, 0.0],2,1), [zeros(2,1), ones(2,1)], [1], [2, 3],
+                                            1, Matrix{Float64}[], zeros(0,2))
+    @test isempty(ParametricDAQP.tree_data(small,:auto,"float",typemax(UInt16)).sequence)
+    @test !isempty(ParametricDAQP.tree_data(small,true,"float",typemax(UInt16)).sequence)
+
+    # The children are stored explicitly if a larger integer type otherwise would be needed
+    for (N,implicit) in ((20_000,true),(40_000,false))
+        children = [isodd(k) ? N+1 : (k÷2 < N ? k÷2+1 : N+2) for k in 1:2N]
+        bst = ParametricDAQP.BinarySearchTree([ones(1,2);[0.0 1.0]], [zeros(2,1),ones(2,1)], 1 .+ (1:N).%2, children,
+                                              N, Matrix{Float64}[], zeros(0,2))
+        @test isempty(ParametricDAQP.tree_data(bst,:auto,"float",typemax(UInt16)).sequence) != implicit
     end
 end
 
@@ -1022,4 +1105,160 @@ end
     Θ4 = (lb=fill(-3.0,4), ub=fill(3.0,4))
     @test solve(condensed_mpc(A2,B2,3;xmax=4.0),Θ4;region_limit=5)[2].status == :RegionLimitReached
     @test_throws ArgumentError solve(merge(mpQP,(stage_ids=[1,2],)),Θ)
+end
+
+@testset "Symmetric solutions" begin
+    # MPC for two connected masses, with one input per mass or only one input
+    Ac, Bc, h = [0.0 0 1 0; 0 0 0 1; -2 1 -0.2 0; 1 -2 0 -0.2], [0.0 0; 0 0; 1 0; 0 1], 0.3
+    function mass_mpc(nu,N)
+        E = exp(h*[Ac Bc[:,1:nu]; zeros(nu,4+nu)])
+        return generate_mpc(E[1:4,1:4],E[1:4,5:end],N,1.0)
+    end
+    opts = Dict(:verbose=>0)
+    box(c=zeros(4),w=ones(4)) = (lb=c-w, ub=c+w)
+    # Move the center of the parameters and of z, and use other units for the parameters
+    xc, zc, w = [0.3,-0.2,0.1,0.4], 0.7, [1.0,10,0.1,100]
+    function shift(q)
+        z, F, B = fill(zc,size(q.H,1)), q.F./w', q.B./w'
+        return (;q..., F, B, f=q.f-F*xc-q.H*z, b=q.b+q.A*z-B*xc), box(xc,w)
+    end
+    function test_tree(bst,sol,q,Θ;tol=1e-6)
+        # (some regions in the solution overlap in sets with a radius of about 1e-7)
+        @test ParametricDAQP.certify_tree(bst,sol;verbose=0,eps=1e-6).certified
+        for _ in 1:500
+            θ = Θ.lb+(Θ.ub-Θ.lb).*rand(4)
+            z,_,exitflag,_ = DAQP.quadprog(Matrix(q.H),q.f+q.F*θ,q.A,q.b+q.B*θ,fill(-1e30,length(q.b)),zeros(Cint,length(q.b)))
+            exitflag == 1 && @test norm(ParametricDAQP.evaluate(bst,θ)-z[q.out_inds],Inf) < tol
+        end
+    end
+
+    for nu in (1,2), shifted in (false,true), clipping in (false,true)
+        q, Θ = shifted ? shift(mass_mpc(nu,3)) : (mass_mpc(nu,3), box())
+        sol,_ = ParametricDAQP.mpsolve(q,Θ;opts)
+        @test sol.symmetric
+        full = ParametricDAQP.build_tree(sol;verbose=0,clipping,symmetry=false)
+        bst = ParametricDAQP.build_tree(sol;verbose=0,clipping,symmetry=true)
+        @test full.mirror_id == 0 && bst.mirror_id > 0
+        @test length(bst.hp_list) < 0.7*length(full.hp_list)
+        test_tree(bst,sol,q,Θ)
+        test_tree(full,sol,q,Θ)
+        # Wrong mirroring is detected
+        bad = ParametricDAQP.BinarySearchTree((name == :out_center ? bst.out_center.+0.1 : getfield(bst,name)
+                                               for name in fieldnames(ParametricDAQP.BinarySearchTree))...)
+        @test !ParametricDAQP.certify_tree(bad,sol;verbose=0,eps=1e-6).certified
+        # By default, mirroring is only used if it is relative to the origin...
+        @test (ParametricDAQP.build_tree(sol;verbose=0).mirror_id > 0) == !shifted
+        # ... since the feedbacks then can be modified
+        if !shifted && !clipping
+            K = randn(4,nu)
+            foreach(f -> f[1:4,:] .-= K, bst.feedbacks)
+            for _ in 1:100
+                θ = 2*rand(4).-1
+                @test norm(ParametricDAQP.evaluate(bst,θ)-ParametricDAQP.evaluate(full,θ)+K'*θ,Inf) < 1e-6 || !any(all(cr.Ath'*θ .<= cr.bth) for cr in sol.CRs)
+            end
+        end
+
+        isnothing(Sys.which("gcc")) && continue
+        for (T,type,tol,compress) in ((Cfloat,"float",1e-3,true),(Cdouble,"double",1e-6,false))
+            dir = tempname()
+            ParametricDAQP.codegen(sol;dir,float_type=type,clipping,compress)
+            src = read(joinpath(dir,"pdaqp.c"),String)
+            @test occursin("is_mirrored",src) && occursin("mirror_parameter",src) == shifted
+            testlib = "tree_test."* Base.Libc.Libdl.dlext
+            run(Cmd(`gcc -Wall -Werror -fPIC -O3 -shared -o $testlib pdaqp.c`; dir))
+            lib = Base.Libc.Libdl.dlopen(joinpath(dir,testlib))
+            evaluate_c = Base.Libc.Libdl.dlsym(lib,:pdaqp_evaluate)
+            for _ in 1:300
+                θn = 2*rand(4).-1
+                any(all(cr.Ath'*θn .<= cr.bth.-1e-4) for cr in sol.CRs) || continue
+                θ = θn./sol.scaling+sol.translation
+                z, θc = zeros(T,nu), T.(θ)
+                T == Cfloat ? ccall(evaluate_c,Cvoid,(Ptr{Cfloat},Ptr{Cfloat}),θc,z) : ccall(evaluate_c,Cvoid,(Ptr{Cdouble},Ptr{Cdouble}),θc,z)
+                @test θc == T.(θ) # (the parameter is not modified)
+                @test norm(z-ParametricDAQP.evaluate(full,θ),Inf) < tol
+            end
+            Base.Libc.Libdl.dlclose(lib)
+        end
+    end
+
+    # Detection
+    q = mass_mpc(1,3)
+    is_symmetric(q,Θ=box()) = first(ParametricDAQP.mpsolve(q,Θ;opts)).symmetric
+    add(q,a,b,B=zeros(1,4)) = (;q..., A=[q.A;a], b=[q.b;b], B=[q.B;B])
+    @test is_symmetric(q)
+    @test is_symmetric(add(q,[1.0 0 0],1.5))  # Can never be active
+    @test !is_symmetric(add(q,[1.0 0 0],0.5))
+    @test !is_symmetric(q,(lb=-ones(4),ub=[1,1,1,0.5]))
+    @test !is_symmetric((;q...,f=[0.1,0,0]))
+    @test is_symmetric(q,(;box()...,A=[ones(4) -ones(4)],b=ones(2)))
+    @test !is_symmetric(q,(;box()...,A=ones(4,1),b=ones(1)))
+    @test is_symmetric(q,(;box()...,A=ones(4,1),b=[4.1]))
+    sense = [zeros(Cint,length(q.b));DAQP.EQUALITY]
+    @test is_symmetric((;add(q,ones(1,3),0.0)...,senses=sense))
+    @test !is_symmetric((;add(q,ones(1,3),0.1)...,senses=sense))
+
+    # Cases where mirroring is not used
+    sol,_ = ParametricDAQP.mpsolve(q,box();opts=Dict(:verbose=>0,:store_dual=>true))
+    @test ParametricDAQP.build_tree(sol;verbose=0,dual=true).mirror_id == 0
+    dir = tempname()
+    ParametricDAQP.codegen(sol;dir,store_offset=true)
+    @test !occursin("is_mirrored",read(joinpath(dir,"pdaqp.c"),String))
+    asym,_ = ParametricDAQP.mpsolve(add(q,[1.0 0 0],0.5),box();opts)
+    @test_logs (:warn,r"not symmetric") match_mode=:any ParametricDAQP.build_tree(asym;symmetry=true)
+end
+
+@testset "Stage-wise exploration with symmetry" begin
+    opts(;kwargs...) = Dict(:verbose=>0,:store_dual=>true,kwargs...)
+    function test_same(q,Θ;is_symmetric=true)
+        full,info_full = ParametricDAQP.mpsolve(q,Θ;opts=opts(use_symmetry=false))
+        sol,info = ParametricDAQP.mpsolve(q,Θ;opts=opts())
+        @test sol.symmetric == is_symmetric
+        @test is_symmetric ? info.nLPs < 0.6*info_full.nLPs : info.nLPs == info_full.nLPs
+        @test info.nCR == info_full.nCR == length(sol.CRs)
+        ref = Dict(cr.AS => cr for cr in full.CRs)
+        @test Set(keys(ref)) == Set(cr.AS for cr in sol.CRs)
+        for cr in sol.CRs
+            cr0 = ref[cr.AS]
+            @test norm(cr.z-cr0.z,Inf) < 1e-6 && norm(cr.lam-cr0.lam,Inf) < 1e-6*max(1,norm(cr0.lam,Inf))
+            @test size(cr.Ath) == size(cr0.Ath) && all(cr0.Ath'*cr.th .<= cr0.bth.+1e-6) && all(cr.Ath'*cr.th .<= cr.bth.+1e-6)
+        end
+        return sol, info
+    end
+    for (nx,nu,N) in ((2,1,5),(3,1,4),(2,2,3))
+        B = Matrix(1.0I,nx,nx)[:,end-nu+1:end].+0.3 # (all states are affected directly)
+        q, stage_ids = generate_mpc(I(nx)+0.2*diagm(1=>ones(nx-1)),B,N,3.0), repeat([repeat(1:N,inner=nu);repeat(1:N,inner=nx)],2)
+        q, Θ = (;q...,stage_ids), (lb=-3*ones(nx),ub=3*ones(nx))
+        sol,info = test_same(q,Θ)
+        bst = ParametricDAQP.build_tree(sol;verbose=0)
+        @test bst.mirror_id > 0 && ParametricDAQP.certify_tree(bst,sol;verbose=0,eps=1e-6).certified
+
+        # Other centers, scaled constraints, a copy of a constraint, and a constraint that is never active
+        xc, z, m = randn(nx), fill(0.5,nu*N), length(q.b)
+        rows, s = [1:m;1], 1 .+rand(m+1)
+        A, b, B = s.*q.A[rows,:], s.*(q.b+q.A*z-q.B*xc)[rows], s.*q.B[rows,:]
+        e1 = [1.0;zeros(nu*N-1)]'
+        q2 = (;q..., f=q.f-q.F*xc-q.H*z, A=[A;e1], b=[b;2.0], B=[B;zeros(1,nx)], stage_ids=[q.stage_ids[rows];1])
+        Θ2 = (lb=Θ.lb+xc,ub=Θ.ub+xc)
+        sol2,_ = ParametricDAQP.mpsolve(q2,Θ2;opts=opts())
+        full2,_ = ParametricDAQP.mpsolve(q2,Θ2;opts=opts(use_symmetry=false))
+        # (The copy does not have a mirrored constraint of its own => there can be fewer copies of regions)
+        ASs, ASs_full = [Set(cr.AS for cr in s.CRs) for s in (sol2,full2)]
+        replace_copy(ASs) = Set(sort([i == m+1 ? 1 : Int(i) for i in AS]) for AS in ASs)
+        @test sol2.symmetric && allunique(cr.AS for cr in sol2.CRs)
+        @test ASs ⊆ ASs_full && replace_copy(ASs) == replace_copy(ASs_full)
+        test_same((;q2...,A=q2.A[1:m,:],b=q2.b[1:m],B=q2.B[1:m,:],stage_ids=q2.stage_ids[1:m]),Θ2)
+
+        # Not symmetric
+        test_same((;q...,b=[0.9;q.b[2:end]]),Θ;is_symmetric=false)
+
+        # Limits and settings
+        for limit in (1,info.nCR÷2,info.nCR-1) # (each thread finishes what it has started before the limit is checked)
+            i = ParametricDAQP.mpsolve(q,Θ;opts=opts(region_limit=limit))[2]
+            @test i.status == :RegionLimitReached || (i.status == :Solved && i.nCR == info.nCR)
+        end
+        @test ParametricDAQP.mpsolve(q,Θ;opts=opts(region_limit=info.nCR))[2].status == :Solved
+        for kw in ((:store_regions=>false,),(:store_regions=>false,:store_AS=>false),(:store_AS=>false,),(:store_points=>false,))
+            @test ParametricDAQP.mpsolve(q,Θ;opts=opts(;kw...))[2].nCR == info.nCR
+        end
+    end
 end

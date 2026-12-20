@@ -45,9 +45,7 @@ end
 
 # Center and radius of the largest ball in the intersection of the cell and region r
 function cell_ball(data::TreeCertData, pathA, pathb, r)
-    A, nth = [pathA data.regA[r]], size(pathA,1)
-    x,exitflag = solve_lp([zeros(nth);-1.0], [[A; ones(1,size(A,2))] [zeros(nth);1.0]], [pathb; data.regb[r]; 1.0])
-    return exitflag == 1 ? (x[1:nth], x[end]) : (fill(NaN,nth), -Inf)
+    return largest_ball([pathA data.regA[r]], [pathb; data.regb[r]])
 end
 
 # The two children of an internal node
@@ -68,13 +66,14 @@ function leaf_error(data::TreeCertData, (id, pathA, pathb, regs))
     max_error, worst = 0.0, nothing
     for r in regs, k in 1:size(F,2)
         f, g = F[:,k], data.CRs[r].z[:,k]
-        is_const = norm(g[1:end-1],Inf) ≤ 1e-9
-        if is_const && g[end] ≥ lims[k,2] - 1e-9     # saturated at upper limit: clamp(f'θ) = upper?
+        # (the feedback in a small region can be inexact => deviations from the limits are included in the error)
+        dev = norm(g[1:end-1],1) .+ abs.(lims[k,:] .- g[end])
+        if dev[2] ≤ data.tol     # saturated at upper limit: clamp(f'θ) = upper?
             v, θ = cell_min(data,f[1:end-1],pathA,pathb,r)
-            err = max(0.0, g[end] - (v + f[end]))
-        elseif is_const && g[end] ≤ lims[k,1] + 1e-9 # saturated at lower limit
+            err = max(0.0, lims[k,2] - (v + f[end])) + dev[2]
+        elseif dev[1] ≤ data.tol # saturated at lower limit
             v, θ = cell_min(data,-f[1:end-1],pathA,pathb,r)
-            err = max(0.0, -v + f[end] - g[end])
+            err = max(0.0, -v + f[end] - lims[k,1]) + dev[1]
         else
             d = f - g
             norm(d,Inf) == 0 && continue
@@ -132,6 +131,8 @@ leaf cell and the region.
 function certify_tree(bst::BinarySearchTree, sol::Solution; eps=1e-8, tol=1e-6, verbose=1)
     CRs = sol.CRs
     nth = size(bst.halfplanes,1)-1
+    is_mirrored = bst.mirror_id > 0 # (θ and the mirrored θ use the same cell => also compare with mirrored regions)
+    is_mirrored && (CRs = [CRs; mirror_region.(CRs,Ref(bst.out_center))])
     isempty(CRs) && return (max_error=0.0, certified=true, n_leaves=0, n_pairs=0, worst=nothing)
     hps = normalize_tree_data(bst.halfplanes,sol.scaling,sol.translation;hps=true)
     fbs = [normalize_tree_data(f,sol.scaling,sol.translation) for f in bst.feedbacks]
@@ -142,7 +143,7 @@ function certify_tree(bst::BinarySearchTree, sol::Solution; eps=1e-8, tol=1e-6, 
     # Normalized region constraints
     regA = [cr.Ath ./ norm.(eachcol(cr.Ath))' for cr in CRs]
     regb = [cr.bth ./ norm.(eachcol(cr.Ath)) for cr in CRs]
-    nc_max = bst.depth + maximum(length(b) for b in regb) + 2
+    nc_max = bst.depth + maximum(length(b) for b in regb) + 3
     N = length(bst.hp_list)
 
     data = TreeCertData(bst, CRs, hps, fbs, lims, regA, regb, eps, tol)
@@ -150,7 +151,8 @@ function certify_tree(bst::BinarySearchTree, sol::Solution; eps=1e-8, tol=1e-6, 
     nt = Threads.nthreads()
     wss = [setup_daqp_workspace(nth, nc_max) for _ in 1:nt]
     # Split the first levels of the tree into subtrees that are certified in parallel
-    nodes = [(1, zeros(nth,0), zeros(0), collect(1:length(CRs)))]
+    root = is_mirrored ? (-Float64.((1:nth) .== bst.mirror_id)[:,:], zeros(1)) : (zeros(nth,0), zeros(0))
+    nodes = [(1, root..., collect(1:length(CRs)))]
     while nt > 1 && length(nodes) < 8nt && any(n->n[1] ≤ N, nodes)
         nodes = reduce(vcat, [n[1] > N ? [n] : collect(split_node(data,n,wss[1])) for n in nodes])
     end
@@ -168,9 +170,10 @@ function certify_tree(bst::BinarySearchTree, sol::Solution; eps=1e-8, tol=1e-6, 
     if !isnothing(worst)
         # Chebyshev ball of the intersection of the leaf cell and the region with the largest error
         center, radius = cell_ball(data, worst.pathA, worst.pathb, worst.region)
-        worst = (leaf=worst.leaf, region=worst.region, output=worst.output,
-                 θ=denormalize(worst.θ,sol.scaling,sol.translation),
-                 center=denormalize(center,sol.scaling,sol.translation), radius=radius)
+        s = worst.region > length(sol.CRs) ? -1 : 1 # (mirrored region)
+        worst = (leaf=worst.leaf, region=mod1(worst.region,length(sol.CRs)), output=worst.output,
+                 θ=denormalize(s*worst.θ,sol.scaling,sol.translation),
+                 center=denormalize(s*center,sol.scaling,sol.translation), radius=radius)
     end
     certified = max_error ≤ tol
     verbose > 0 && !certified && @warn "Binary search tree not certified: max error $max_error at $worst"
