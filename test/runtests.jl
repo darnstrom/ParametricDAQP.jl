@@ -589,6 +589,14 @@ end
     end
 end
 
+@testset "BST with a single region" begin
+    mpQP = (H=[1.0;;], f=[0.0], F=[-1.0;;], A=[1.0; -1.0;;], b=[1.0, 1.0], B=zeros(2,1))
+    sol,_ = ParametricDAQP.mpsolve(mpQP,(lb=[0.1],ub=[0.5]);opts=Dict(:verbose=>0))
+    @test length(sol.CRs) == 1
+    bst = ParametricDAQP.build_tree(sol;verbose=0)
+    @test ParametricDAQP.evaluate(bst,[0.25]) ≈ [0.25]
+end
+
 @testset "BST certification" begin
     # Random mpQP
     n,m,nth = 6,10,3
