@@ -558,6 +558,37 @@ end
     ParametricDAQP.DAQPBase.free_c_workspace(ws.p)
 end
 
+@testset "Infeasible pairs of constraints" begin
+    # The pairs should be the same as when each feasibility problem is solved from scratch
+    function reference(prob,Θ,ids)
+        A,B = prob isa ParametricDAQP.MPLDP ? (prob.M,prob.d) : (prob.A,prob.B)
+        Alift = [-B[1:end-1,:]' A; Θ.A' zeros(length(Θ.b),prob.n)]
+        masks = zeros(UInt64,size(B,2))
+        for i in ids, j in ids
+            sense = zeros(Cint,size(Alift,1))
+            sense[[prob.eq_ids;i;j]] .= DAQPBase.EQUALITY
+            exitflag = DAQPBase.quadprog(zeros(0,0),zeros(0),Alift,[B[end,:];Θ.b],Float64[],sense)[3]
+            (i == j || exitflag < 0) && (masks[i] |= UInt64(1) << (j-1))
+        end
+        return masks
+    end
+    n,m,nth = 4,8,2
+    for k in 1:10, singular in (false,true), eq_ids in (Int[],[2])
+        M,A = randn(n,n),randn(m,n)
+        singular && (M[:,1] .= 0)
+        # With opposite, identical, and parallel constraints
+        mpQP = (H=M'*M+(singular ? 0 : 1)*I(n), f=randn(n), F=randn(n,nth), A=[A;-A;A[1:2,:];A[3:4,:]],
+                b=[ones(2m+2);2*ones(2)], B=zeros(2m+4,nth), eq_ids=eq_ids)
+        Θ = (ub=ones(nth),lb=-ones(nth),A=ones(nth,1),b=[0.5])
+        prob = ParametricDAQP.setup_mpp(mpQP)
+        prob,Θ,_ = ParametricDAQP.normalize_parameters(prob,Θ)
+        ids = setdiff(1:2m+4,eq_ids)
+        ws = ParametricDAQP.setup_workspace(Θ,2m+4)
+        @test ParametricDAQP.get_ignore_masks(prob,Θ,UInt64,ids,ws) == reference(prob,Θ,ids)
+        DAQPBase.free_c_workspace(ws.DAQP_workspace)
+    end
+end
+
 @testset "BST certification" begin
     # Random mpQP
     n,m,nth = 6,10,3
