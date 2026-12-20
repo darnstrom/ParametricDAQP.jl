@@ -54,7 +54,8 @@ function get_halfplanes(CRs; tol=1e-8)
         h = hp_ids[rep[i]]
         reg2hp[facet2reg[i]][h] = @views dot(f[1:end-1], hps[h][1:end-1]) > 0 ? 1 : -1
     end
-    return hcat(hps...), reg2hp
+    # (hcat(hps...) would be compiled for each new number of halfplanes, which can take several seconds)
+    return isempty(hps) ? zeros(dim,0) : reduce(hcat,hps), reg2hp
 end
 
 # Remove halfplanes that have regions on both sides that all have the same feedback.
