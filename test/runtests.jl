@@ -950,6 +950,8 @@ end
     @test active_sets(sol) == active_sets(sol_ref)
     @test info.status == :Solved
     @test info.used_stages && !info_ref.used_stages
+    # The order of the regions does not depend on the threads
+    @test all([cr.AS for cr in ParametricDAQP.mpsolve(mpQP,Θ;opts=Dict(:verbose=>0))[1].CRs] == [cr.AS for cr in sol.CRs] for _ in 1:5)
 
     # Exploration continues as usual if the stages cannot be used
     prob = ParametricDAQP.setup_mpp(mpQP)

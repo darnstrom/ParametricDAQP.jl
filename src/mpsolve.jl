@@ -4,7 +4,8 @@
 # which is often much faster for MPC problems. For MPC, the stage of a constraint should be the last control
 # move that it depends on. (Other stage_ids give the same solution, but less efficiently.)
 # If stage_ids are not given, stages are detected from the sparsity of the constraints and used if the problem
-# turns out to not be small (unless opts.detect_stages = false).
+# turns out to not be small (unless opts.detect_stages = false). Regions are only obtained when the last stage has been solved.
+# Hence, use detect_stages = false to get as many regions as possible if the time limit might be reached.
 function mpsolve(mpQP,Θ;opts=nothing, AS0 = nothing)
     opts = Settings(opts)
     # Hande bounds 

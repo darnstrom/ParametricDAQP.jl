@@ -254,6 +254,7 @@ function solve_stage(prob, Θ, A, tails, hrows, Jh, never_active, opts, tlimit; 
     nExplored > max_work && return CriticalRegion[], Tuple{Vector{Int},Vector{Int}}[], (nLPs=0, nExplored=0, status=:WorkLimitReached)
 
     found = [Tuple{Vector{Int},Vector{Int}}[] for _ in items]
+    regions = [CriticalRegion[] for _ in items] # (stored per item => the order does not depend on the threads)
     wss = [setup_workspace(Θ, size(A,1); opts) for _ in 1:Threads.nthreads()]
     next, nCR, work = Threads.Atomic{Int}(1), Threads.Atomic{Int}(0), Threads.Atomic{Int}(nExplored)
     Threads.@threads for ws in wss
@@ -261,6 +262,7 @@ function solve_stage(prob, Θ, A, tails, hrows, Jh, never_active, opts, tlimit; 
             c = Threads.atomic_add!(next,1)
             c ≤ length(items) || break
             nLPs0 = ws.nLPs
+            ws.F = regions[c]
             test_heads!(found[c], ws, prob, items[c]..., hrows, opts, At, never_active)
             Threads.atomic_add!(nCR, length(found[c]))
             Threads.atomic_add!(work, ws.nLPs-nLPs0)
@@ -269,7 +271,7 @@ function solve_stage(prob, Θ, A, tails, hrows, Jh, never_active, opts, tlimit; 
     status = next[] > length(items) ? :Solved : time_ns() > tlimit ? :TimeLimitReached :
         work[] > max_work ? :WorkLimitReached : :RegionLimitReached
 
-    CRs, nLPs = reduce(vcat, [ws.F for ws in wss]), sum(ws.nLPs for ws in wss)
+    CRs, nLPs = reduce(vcat, regions), sum(ws.nLPs for ws in wss)
     foreach(ws -> DAQPBase.free_c_workspace(ws.DAQP_workspace), wss)
     return CRs, reduce(vcat,found), (nLPs=nLPs, nExplored=nExplored, status=status)
 end
