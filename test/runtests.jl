@@ -906,6 +906,20 @@ end
         end
     end
 end
+@testset "Clipping with parameter-dependent bounds" begin
+    # u ≤ 1 is a limit for the output u, but -u ≤ 1 + θ₁ is not
+    mpQP = (H=[2.0 0.5; 0.5 1.0], f=zeros(2), F=[3.0 1.0; 1.0 -2.0], A=[1.0 0; -1 0; 1 1; -1 -1], b=[1.0;1;2;2],
+            B=[0.0 0; 1 0; 0 0; 0 0], out_inds=[1])
+    sol,_ = ParametricDAQP.mpsolve(mpQP,(lb=-ones(2),ub=ones(2));opts=Dict(:verbose=>0))
+    @test sol.problem.out_lims[1,2] == 1.0 && sol.problem.out_lims[1,1] ≤ -1e30
+    bst = ParametricDAQP.build_tree(sol;verbose=0,clipping=true)
+    for θ in [[1.0,0.55],[-1.0,0.0],[0.5,-0.5],[0.0,1.0]]
+        zref,_,exitflag,_ = DAQP.quadprog(mpQP.H,mpQP.f+mpQP.F*θ,mpQP.A,mpQP.b+mpQP.B*θ,fill(-1e30,4))
+        @test exitflag == 1
+        @test ParametricDAQP.evaluate(bst,θ)[1] ≈ zref[1] atol=1e-8
+    end
+end
+
 @testset "basic_mpVI.jl" begin
     # [ 1 1]     [-1]
     # [-1 1] x + [ 1] = 0
