@@ -896,6 +896,32 @@ end
     @test(norm(x - [1; 0]) <= tol * 10)
 end
 
+@testset "Initial active set with equality constraints" begin
+    # MPC with z = (x₀,...,x_N,u,t), the dynamics as equality constraints and the penalty 10∑ max(xₖ₁-0.5,0)
+    # through epigraph variables t (as formulated by, e.g., CVXPY). t ≥ 0 is active at the initial parameter
+    N, nx = 3, 2
+    Ad, Bd = [1 0.5; 0 1], [0.125; 0.5]
+    nX = nx*(N+1)
+    Aeq = [I(nX)-kron(diagm(-1=>ones(N)),Ad) [zeros(nx,N); -kron(I(N),Bd)] zeros(nX,N)]
+    S = [zeros(N,nx) kron(I(N),[1 0])] # selects xₖ₁
+    E = kron(I(N),[1;-1]) # (the order of the constraints affects whether the multipliers were lost)
+    A = [Aeq; zeros(2N,nX) E zeros(2N,N); kron(S,[1;0]) zeros(2N,N) -kron(I(N),[1;1])]
+    b = [zeros(nX); ones(2N); repeat([0.5;0],N)]
+    B = [I(nx); zeros(size(A,1)-nx,nx)]
+    H = diagm([fill(2.0,nX); fill(0.2,N); fill(1e-6,N)])
+    f = [zeros(nX+N); fill(10.0,N)]
+    mpQP = (H=H, f=f, F=zeros(nX+2N,nx), A=A, b=b, B=B, eq_ids=collect(1:nX))
+    sol,info = ParametricDAQP.mpsolve(mpQP,(lb=-ones(nx),ub=ones(nx)))
+    @test info.nCR > 1
+    senses = zeros(Cint,length(b)); senses[1:nX] .= DAQPBase.EQUALITY
+    for θ in collect.(eachcol(2*rand(nx,500).-1))
+        bθ = b+B*θ
+        xref,_,_,_ = DAQPBase.quadprog(H,f,A,bθ,[bθ[1:nX]; fill(-1e30,length(b)-nX)],senses)
+        inds = pointlocation(θ,sol.CRs)
+        @test !isempty(inds) && isapprox(sol.CRs[inds[1]].z'*[θ;1], xref, atol=1e-5)
+    end
+end
+
 @testset "VI.jl" begin
     # [ 1 1]     [-1]
     # [-1 1] x + [ 1] = 0
