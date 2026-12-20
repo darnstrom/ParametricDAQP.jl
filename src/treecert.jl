@@ -45,9 +45,7 @@ end
 
 # Center and radius of the largest ball in the intersection of the cell and region r
 function cell_ball(data::TreeCertData, pathA, pathb, r)
-    A, nth = [pathA data.regA[r]], size(pathA,1)
-    x,exitflag = solve_lp([zeros(nth);-1.0], [[A; ones(1,size(A,2))] [zeros(nth);1.0]], [pathb; data.regb[r]; 1.0])
-    return exitflag == 1 ? (x[1:nth], x[end]) : (fill(NaN,nth), -Inf)
+    return largest_ball([pathA data.regA[r]], [pathb; data.regb[r]])
 end
 
 # The two children of an internal node
@@ -68,13 +66,14 @@ function leaf_error(data::TreeCertData, (id, pathA, pathb, regs))
     max_error, worst = 0.0, nothing
     for r in regs, k in 1:size(F,2)
         f, g = F[:,k], data.CRs[r].z[:,k]
-        is_const = norm(g[1:end-1],Inf) ≤ 1e-9
-        if is_const && g[end] ≥ lims[k,2] - 1e-9     # saturated at upper limit: clamp(f'θ) = upper?
+        # (the feedback in a small region can be inexact => deviations from the limits are included in the error)
+        dev = norm(g[1:end-1],1) .+ abs.(lims[k,:] .- g[end])
+        if dev[2] ≤ data.tol     # saturated at upper limit: clamp(f'θ) = upper?
             v, θ = cell_min(data,f[1:end-1],pathA,pathb,r)
-            err = max(0.0, g[end] - (v + f[end]))
-        elseif is_const && g[end] ≤ lims[k,1] + 1e-9 # saturated at lower limit
+            err = max(0.0, lims[k,2] - (v + f[end])) + dev[2]
+        elseif dev[1] ≤ data.tol # saturated at lower limit
             v, θ = cell_min(data,-f[1:end-1],pathA,pathb,r)
-            err = max(0.0, -v + f[end] - g[end])
+            err = max(0.0, -v + f[end] - lims[k,1]) + dev[1]
         else
             d = f - g
             norm(d,Inf) == 0 && continue

@@ -329,6 +329,13 @@ function solve_lp(c, A, b)
     return x, exitflag
 end
 
+# Center and radius of the largest ball in {θ : A'θ ≤ b} (where the columns of A have norm 1)
+function largest_ball(A, b)
+    nth = size(A,1)
+    x,exitflag = solve_lp([zeros(nth);-1.0], [[A; ones(1,size(A,2))] [zeros(nth);1.0]], [b; 1.0])
+    return exitflag == 1 ? (x[1:nth], x[end]) : (fill(NaN,nth), -Inf)
+end
+
 # Is c'θ ≥ t for all θ in {θ : A1'θ ≤ b1, A2'θ ≤ b2}, which is contained in -1 ≤ θ ≤ 1?
 # Equivalent to comparing the minimum from solve_lp with t, but it is often enough to use a known point in the
 # set (if given), or to check if {θ : c'θ ≤ t} intersects the set (in the workspace ws, which is much cheaper
@@ -679,7 +686,12 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
             verbose >= 2 && length(U) % 50 == 0 && print_tree_build(U,jump_list,depth)
             if isempty(hp_id) # Should never happen, but might due to numerics
                 jump_list[self_id] = 0 # pointing at root node -> leaf
-                hp_list[self_id] = first(get_fbid(reg_ids))
+                # Regions can overlap slightly => use the one that covers most of the cell
+                Ac = reduce(hcat,[sgn*hps[1:end-1,h] for (h,sgn) in branches]; init=zeros(size(hps,1)-1,0))
+                bc = Float64[sgn*hps[end,h] for (h,sgn) in branches]
+                ids_left = findall(reg_ids)
+                radii = [last(largest_ball([Ac CRs[i].Ath], [bc; CRs[i].bth])) for i in ids_left]
+                hp_list[self_id] = fb_ids[ids_left[argmax(radii)]]
                 @debug "Superfluous branch -> might be due to bad numerics"
                 continue
             end

@@ -637,6 +637,15 @@ end
         @test sort(unique(c-N for c in bst_approx.children if c > N)) == 1:length(bst_approx.feedbacks)
     end
 
+    # Two connected masses: some nodes contain regions that cannot be separated by the halfplanes
+    # (since some regions in the solution overlap in sets with a radius of about 1e-7)
+    E = exp(0.3*[0 0 1 0 0 0; 0 0 0 1 0 0; -2 1 -0.2 0 1 0; 1 -2 0 -0.2 0 1; zeros(2,6)])
+    sol2,_ = ParametricDAQP.mpsolve(generate_mpc(E[1:4,1:4],E[1:4,5:6],4,1.0),(lb=-ones(4),ub=ones(4));opts=Dict(:verbose=>0))
+    for clipping in (false,true)
+        bst = ParametricDAQP.build_tree(sol2;verbose=0,clipping)
+        @test ParametricDAQP.certify_tree(bst,sol2;verbose=0,eps=1e-6).certified
+    end
+
     # With certify=true, build_tree warns if the tree is not certified (here: an impossible feedback tolerance)
     @test_logs (:warn,r"does not give the correct solution") match_mode=:any ParametricDAQP.build_tree(sol;verbose=0,clipping=false,fb_tol=0.3,certify=true)
     @test_logs ParametricDAQP.build_tree(sol;verbose=0,clipping=false,certify=true)
