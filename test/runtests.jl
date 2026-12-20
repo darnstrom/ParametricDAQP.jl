@@ -761,6 +761,95 @@ end
     end
 end
 
+@testset "Compressed BST in generated code" begin
+    # Maximum matching between nodes and children, compared with brute force
+    function max_matching(ch,i=1,taken=Int[])
+        N = length(ch)÷2
+        i > N && return 0
+        return maximum([max_matching(ch,i+1,taken);
+                        [1+max_matching(ch,i+1,[taken;c]) for c in ch[2i-1:2i] if c <= N && !(c in taken)]])
+    end
+    for _ in 1:200
+        N = rand(1:7)
+        ch = reduce(vcat,[(a = rand(i+1:N+3); [a, rand(setdiff(i+1:N+3,a))]) for i in 1:N])
+        succ = ParametricDAQP.match_children(ch)
+        firsts = [ch[2i-2+succ[i]] for i in 1:N if succ[i] > 0]
+        @test allunique(firsts) && all(firsts .<= N) && length(firsts) == max_matching(ch)
+    end
+
+    # Evaluate the generated code in the points given by the columns of X
+    function evaluate_c(bst,X,::Type{T};kwargs...) where {T}
+        srcdir = tempname()
+        ParametricDAQP.codegen(bst;dir=srcdir,float_type=(T == Float32 ? "float" : "double"),kwargs...)
+        testlib = "tree_test."* Base.Libc.Libdl.dlext
+        run(Cmd(`gcc -fPIC -O3 -shared -o $testlib pdaqp.c`; dir=srcdir))
+        z, λ = zeros(T,size(bst.feedbacks[1],2)), zeros(T,isempty(bst.duals) ? 0 : size(bst.duals[1],2))
+        lib = Base.Libc.Libdl.dlopen(joinpath(srcdir,testlib))
+        f = Base.Libc.Libdl.dlsym(lib,:pdaqp_evaluate)
+        out = map(eachcol(X)) do x
+            isempty(λ) ? ccall(f,Cvoid,(Ptr{T},Ptr{T}),T.(x),z) : ccall(f,Cvoid,(Ptr{T},Ptr{T},Ptr{T}),T.(x),z,λ)
+            [z;λ]
+        end
+        Base.Libc.Libdl.dlclose(lib)
+        return reduce(hcat,out), read(joinpath(srcdir,"pdaqp.c"),String)
+    end
+    # A problem for which the facet-to-facet property does not hold (with several outputs) and an MPC problem
+    f2f = (H=diagm(ones(3)), f=zeros(3,1), F=zeros(3,2), b=-ones(6), B=[1.0 0; -1 0; 0 -1; 0 1;1 0; -1 0],
+           A=[1 0 -1; -1 0 -1; 0 1 -1; 0 -1 -1; 3/4 16/25 -1; -3/4 -16/25 -1])
+    N, Ad, Bd = 4, [1.0 1; 0 1], [0.5;1.0]
+    Φ = reduce(vcat,[Ad^k for k in 1:N])
+    Γ = reduce(vcat,[reduce(hcat,[k >= j ? Ad^(k-j)*Bd : zeros(2) for j in 1:N]) for k in 1:N])
+    mpc = (H=Γ'*Γ+0.1*I(N), f=zeros(N), F=Γ'*Φ, A=[I(N);-I(N);Γ;-Γ], b=[ones(2N);3*ones(4N)],
+           B=[zeros(2N,2);-Φ;Φ])
+    for (mpQP,lim) in ((f2f,1.5),(mpc,3.0)), dual in (false,true), clipping in (dual ? (false,) : (false,true))
+        mpQP === f2f && clipping && continue
+        (mpQP === mpc && !dual) && (mpQP = (;mpQP...,out_inds=[1]))
+        sol,_ = ParametricDAQP.mpsolve(mpQP,(lb=-lim*ones(2),ub=lim*ones(2));
+                                       opts=Dict(:verbose=>0,:lowdim_tol=>1e-9,:store_dual=>dual))
+        bst = ParametricDAQP.build_tree(sol;verbose=0,clipping,dual)
+        @test size(bst.hp_laws) == (2,size(bst.halfplanes,2))
+        mpQP === f2f && @test all(>(0),bst.hp_laws)
+        @test any(>(0),bst.hp_laws)
+        # The laws give the same halfplanes
+        for h in findall(>(0),bst.hp_laws[1,:])
+            li,lj = [ParametricDAQP.get_law(i,bst.feedbacks,bst.clipping) for i in bst.hp_laws[:,h]]
+            d, hp = li-lj, bst.halfplanes[:,h].*[ones(2);-1]
+            @test norm(d/norm(d)-hp/norm(hp)) < 1e-7
+        end
+        if !isnothing(Sys.which("gcc"))
+            # Random points in the interior of the regions (the leaf is ambiguous on the halfplanes)
+            X = filter(θ->any(all(cr.Ath'*θ .<= cr.bth.-1e-4) for cr in sol.CRs), [2*rand(2).-1 for _ in 1:1000])
+            X = reduce(hcat,[θ./sol.scaling+sol.translation for θ in X])
+            zref = reduce(hcat,[ParametricDAQP.evaluate(bst,x) for x in eachcol(X)])
+            for (T,tol) in ((Float32,1e-4),(Float64,1e-8))
+                out_ref,_ = evaluate_c(bst,X,T;compress=false)
+                out,src = evaluate_c(bst,X,T;compress=true,store_transpose=true,store_offset=true)
+                @test occursin("pdaqp_tree",src) && occursin("pdaqp_hp_laws",src)
+                @test norm(out[1:size(zref,1),:]-zref,Inf) < tol
+                @test norm(out-out_ref,Inf) < tol
+            end
+            # Halfplanes are always stored for types with unknown precision
+            out,src = evaluate_c(bst,X,Float64;compress=true,c_float_store="long double")
+            @test !occursin("pdaqp_hp_laws",src) && occursin("pdaqp_tree",src)
+            @test norm(out[1:size(zref,1),:]-zref,Inf) < 1e-8
+        end
+    end
+
+    # Compression is not used for small trees by default
+    small = ParametricDAQP.BinarySearchTree(reshape([1.0, 0.0],2,1), [zeros(2,1), ones(2,1)], [1], [2, 3],
+                                            1, Matrix{Float64}[], zeros(0,2))
+    @test isempty(ParametricDAQP.tree_data(small,:auto,"float",typemax(UInt16)).sequence)
+    @test !isempty(ParametricDAQP.tree_data(small,true,"float",typemax(UInt16)).sequence)
+
+    # The children are stored explicitly if a larger integer type otherwise would be needed
+    for (N,implicit) in ((20_000,true),(40_000,false))
+        children = [isodd(k) ? N+1 : (k÷2 < N ? k÷2+1 : N+2) for k in 1:2N]
+        bst = ParametricDAQP.BinarySearchTree([ones(1,2);[0.0 1.0]], [zeros(2,1),ones(2,1)], 1 .+ (1:N).%2, children,
+                                              N, Matrix{Float64}[], zeros(0,2))
+        @test isempty(ParametricDAQP.tree_data(bst,:auto,"float",typemax(UInt16)).sequence) != implicit
+    end
+end
+
 @testset "Unconstrained" begin
     n,nth = 10,5
     mpQP,Θ = generate_mpQP(n,0,nth)

@@ -9,16 +9,26 @@ function write_array(f,A,name,type)
     write(f,"};\n")
 end
 
+"""
+    codegen(sol; dir="codegen", fname="pdaqp", float_type="float", compress=:auto, ...)
+
+Generate C code for evaluating the explicit solution `sol` with a binary search tree.
+
+With `compress=true`, halfplanes are, when possible, given by the difference between two stored control laws,
+and one child of each node is, when possible, stored directly after the node. This requires less memory, but
+gives slightly larger rounding errors close to the halfplanes. With `compress=:auto` (default), this is done
+if it reduces the total memory.
+"""
 function codegen(sol::Solution;dir="codegen",fname="pdaqp", float_type="float", c_float_store=float_type, int_type=nothing,
         max_reals=1e12, dual = false, clipping=:auto, max_error=0.0, n_candidates=20, certify=false,
-        store_transpose=false, store_offset=false)
+        store_transpose=false, store_offset=false, compress=:auto)
     bst = build_tree(sol;max_reals,dual,clipping,max_error,n_candidates,certify);
     isnothing(bst) && return -1
-    codegen(bst;dir,fname,float_type,int_type,c_float_store,store_transpose,store_offset)
+    codegen(bst;dir,fname,float_type,int_type,c_float_store,store_transpose,store_offset,compress)
     return 1
 end
 
-function codegen(bst::BinarySearchTree; dir="codegen",fname="pdaqp", float_type="float", c_float_store=float_type, int_type=nothing, store_transpose=false, store_offset=false)
+function codegen(bst::BinarySearchTree; dir="codegen",fname="pdaqp", float_type="float", c_float_store=float_type, int_type=nothing, store_transpose=false, store_offset=false, compress=:auto)
     isdir(dir) || mkdir(dir)
     # Integer type for the indices of the tree (smallest type that fits if not specified)
     n_nodes = length(bst.hp_list)
@@ -29,10 +39,11 @@ function codegen(bst::BinarySearchTree; dir="codegen",fname="pdaqp", float_type=
     if !isnothing(int_max) && max_index > int_max
         @warn "Tree indices (max $max_index) do not fit in int_type=\"$int_type\", use a larger type (e.g., int_type=\"unsigned int\")"
     end
+    data = tree_data(bst, compress, c_float_store, something(int_max,typemax(Int)))
     # Get number of outputs
     nth,nz = size(bst.feedbacks[1]).-(1,0)
     # Concatenate feedbacks into one array (normal layout)
-    feedbacks = reduce(hcat,bst.feedbacks)
+    feedbacks = data.feedbacks
     # Optionally also build transposed layout
     feedbacks_T = store_transpose ? reduce(hcat,[collect(f') for f in bst.feedbacks]) : nothing
 
@@ -58,7 +69,7 @@ function codegen(bst::BinarySearchTree; dir="codegen",fname="pdaqp", float_type=
     eval_sol_args = isempty(duals) ? "c_float* solution" : "c_float* solution, c_float* dual"
     write(fh, "void $(fname)_evaluate(c_float* parameter, $eval_sol_args);\n")
     write(fh, "extern c_float_store $(fname)_feedbacks[$(length(feedbacks))];\n")
-    store_transpose && write(fh, "extern c_float_store $(fname)_feedbacks_T[$(length(feedbacks))];\n")
+    store_transpose && write(fh, "extern c_float_store $(fname)_feedbacks_T[$(length(feedbacks_T))];\n")
     store_offset && write(fh, "extern volatile int $(fname)_feedback_offset;\n")
 
     !isempty(bst.clipping) && write(fh, "c_float $(fname)_clip(c_float v, c_float min, c_float max);\n")
@@ -68,7 +79,7 @@ function codegen(bst::BinarySearchTree; dir="codegen",fname="pdaqp", float_type=
     # Write source file
     fsrc = open(joinpath(dir,fname*".c"), "w")
     write(fsrc, "#include \"$fname.h\"\n")
-    write_array(fsrc,bst.halfplanes,fname*"_halfplanes","c_float_store")
+    (isempty(data.halfplanes) && !isempty(data.laws)) || write_array(fsrc,data.halfplanes,fname*"_halfplanes","c_float_store")
     write_array(fsrc,feedbacks,fname*"_feedbacks","c_float_store")
     store_offset && write(fsrc, "volatile int $(fname)_feedback_offset;\n");
     !isnothing(feedbacks_T) && write_array(fsrc,feedbacks_T,fname*"_feedbacks_T","c_float_store")
@@ -76,25 +87,24 @@ function codegen(bst::BinarySearchTree; dir="codegen",fname="pdaqp", float_type=
     !isempty(bst.clipping) && write_array(fsrc,bst.clipping[:,1],fname*"_out_min","c_float")
     !isempty(bst.clipping) && write_array(fsrc,bst.clipping[:,2],fname*"_out_max","c_float")
     # -1 to indices since 0 index C is 1 index Julia
-    write_array(fsrc,bst.hp_list.-1,fname*"_hp_list","c_int")
-    write_array(fsrc,bst.children.-1,fname*"_children","c_int")
+    isempty(data.laws) || write_array(fsrc,data.laws,fname*"_hp_laws","c_int")
+    if isempty(data.sequence)
+        write_array(fsrc,data.hp_list.-1,fname*"_hp_list","c_int")
+        write_array(fsrc,bst.children.-1,fname*"_children","c_int")
+    else
+        write_array(fsrc,data.sequence,fname*"_tree","c_int")
+    end
 
     clip_call = isempty(bst.clipping) ? "val" : "$(fname)_clip(val,$(fname)_out_min[i],$(fname)_out_max[i])"
     clip_call_t = isempty(bst.clipping) ? "solution[i]" : "$(fname)_clip(solution[i],$(fname)_out_min[i],$(fname)_out_max[i])"
     src_code = """void $(fname)_evaluate(c_float* parameter, $eval_sol_args){
         int i,j,disp;
-        int id;
+        int id,hp,below;
         c_float val;
         id = 0;
-        while(id < $(uppercase(fname))_N_NODES){
-            // Compute halfplane value
-            disp = $(fname)_hp_list[id]*($(uppercase(fname))_N_PARAMETER+1);
-            for(i=0, val=0; i<$(uppercase(fname))_N_PARAMETER; i++)
-                val += parameter[i] * $(fname)_halfplanes[disp++];
-            id = $(fname)_children[2*id + (val <= $(fname)_halfplanes[disp])];
-        }
+$(search_code(fname,data))
         // Leaf node reached -> evaluate affine function
-        id -= $(uppercase(fname))_N_NODES;
+        id -= $(isempty(data.sequence) ? n_nodes : length(data.sequence));
         disp = id*($(uppercase(fname))_N_PARAMETER+1)*$(uppercase(fname))_N_SOLUTION;
         for(i=0; i < $(uppercase(fname))_N_SOLUTION; i++){
             for(j=0, val=0; j < $(uppercase(fname))_N_PARAMETER; j++)
@@ -165,6 +175,42 @@ int main(){
 }
           """)
     close(fex)
+end
+
+# C code for finding the leaf that contains the parameter (see tree_data for the content of data)
+function search_code(fname,data)
+    nth, n_laws = uppercase(fname)*"_N_PARAMETER", length(data.laws)÷2
+    explicit = """{
+                // Halfplane is stored
+                disp = (hp-$n_laws)*($nth+1);
+                for(i=0, val=0; i<$nth; i++)
+                    val += parameter[i] * $(fname)_halfplanes[disp++];
+                below = val <= $(fname)_halfplanes[disp];
+            }"""
+    from_laws = """{
+                // Halfplane given by the difference between two control laws
+                const c_float_store* law1 = &$(fname)_feedbacks[$(fname)_hp_laws[2*hp]*($nth+1)];
+                const c_float_store* law2 = &$(fname)_feedbacks[$(fname)_hp_laws[2*hp+1]*($nth+1)];
+                for(i=0, val=0; i<$nth; i++)
+                    val += parameter[i] * (law1[i]-law2[i]);
+                below = val <= law2[$nth]-law1[$nth];
+            }"""
+    halfplane = n_laws == 0 ? explicit : isempty(data.halfplanes) ? from_laws :
+        "if(hp < $n_laws)$from_laws\n            else$explicit"
+    isempty(data.sequence) && return """
+        while(id < $(uppercase(fname))_N_NODES){
+            hp = $(fname)_hp_list[id];
+            $halfplane
+            id = $(fname)_children[2*id+below];
+        }"""
+    return """
+        while(id < $(length(data.sequence))){
+            hp = $(fname)_tree[id] >> 2;
+            j = $(fname)_tree[id++] & 3; // Child that is stored directly after the node (2 if none)
+            $halfplane
+            if(j == 2) id = $(fname)_tree[id+below];
+            else id = (j == below) ? id+1 : $(fname)_tree[id];
+        }"""
 end
 
 function codegen_implicit(mpp;fname="pdaqp_workspace", dir="codegen", opt_settings=nothing, src=true, float_type="double",warm_start=false)

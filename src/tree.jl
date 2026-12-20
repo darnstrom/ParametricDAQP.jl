@@ -7,7 +7,11 @@ struct BinarySearchTree
     depth::Int
     duals::Vector{Matrix{Float64}}
     clipping::Matrix{Float64}
+    hp_laws::Matrix{Int}  # Halfplane h: law hp_laws[1,h] ≤ law hp_laws[2,h] (0 if not given by laws, see compress.jl)
+    hp_amps::Vector{Float64} # Sensitivity to rounding errors in the laws when halfplanes are given by hp_laws
 end
+BinarySearchTree(hps,fbs,hp_list,children,depth,duals,clipping) =
+    BinarySearchTree(hps,fbs,hp_list,children,depth,duals,clipping,zeros(Int,2,size(hps,2)),fill(Inf,size(hps,2)))
 
 # Collect the unique halfplanes a'θ ≤ b that are facets of the regions. reg2hp[i][h] is the sign with which
 # halfplane h appears in region i. Two facets give the same halfplane if [a;b] are equal up to sign and tol.
@@ -720,15 +724,20 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
     hp_list,children,root = fold_tree(hp_list,jump_list)
     isempty(hp_list) && (fbs = fbs[[root]]) # Root is a leaf
     # Remove superfluous HPs
+    hp_fbs = neighboring_feedbacks(sort(unique(hp_list)), reg2hp, fb_ids)
     hps,hp_list= remove_redundant_hps(hp_list,hps)
     # Remove feedbacks that are not used in any leaf
+    all_fbs, fb_map = fbs, collect(1:length(fbs))
     if !dual && !isempty(hp_list)
         N = length(hp_list)
         used = sort(unique(c-N for c in children if c > N))
         old2new = Dict(fid => k for (k,fid) in enumerate(used))
         children = [c > N ? N+old2new[c-N] : c for c in children]
         fbs = fbs[used]
+        fb_map = [get(old2new,fid,0) for fid in 1:length(all_fbs)]
     end
+    # Halfplanes that are given by the difference between two control laws
+    hp_laws, hp_amps = find_law_pairs(hps, hp_fbs, all_fbs, fb_map, fbs, lims)
 
     # Denormalize
     hps = denormalize(hps,sol.scaling,sol.translation;hps=true)
@@ -741,7 +750,7 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
     foreach(w->DAQPBase.free_c_workspace(w.p), ws)
 
     zlims = clipping ? sol.problem.out_lims : zeros(0,2)
-    bst = BinarySearchTree(hps,fbs,hp_list,children,depth, fbs_dual, zlims)
+    bst = BinarySearchTree(hps,fbs,hp_list,children,depth, fbs_dual, zlims, hp_laws, hp_amps)
     if certify
         cert = certify_tree(bst, sol; tol=max_error+1e-6, verbose=0)
         cert.certified || @warn "The binary search tree does not give the correct solution everywhere" cert.max_error cert.worst
