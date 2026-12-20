@@ -519,7 +519,8 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
     if(length(CRs) == 1) # Single region => can directly return
         zlims = clipping ? sol.problem.out_lims : zeros(0,2)
         dim = size(CRs[1].Ath, 1) + 1
-        return BinarySearchTree(zeros(0,dim),[CRs[1].z],Int[],Int[],0,Matrix{Float64}[], zlims)
+        fb = denormalize(CRs[1].z,sol.scaling,sol.translation)
+        return BinarySearchTree(zeros(0,dim),[fb],Int[],Int[],0,Matrix{Float64}[], zlims)
     end
     # Get halfplanes and feedbacks
     hps,reg2hp = get_halfplanes(CRs;tol=hp_tol)
