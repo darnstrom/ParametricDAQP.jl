@@ -910,6 +910,69 @@ end
     @test(norm(x - [0; 1]) <= tol * 10)
 end
 
+@testset "Automatic detection of stages" begin
+    nx,nu,N = 3,1,5
+    # Supports for state constraints, where variables of earlier stages are part of more constraints
+    Γ = [j ≤ (i+1)÷2 ? 1.0+i*j/10 : 0.0 for i in 1:2N, j in 1:N]
+    A = [I(N);Γ]
+    x_ids = repeat(1:N,inner=2) # stages of the state constraints
+    ids,is_nested = ParametricDAQP.detect_stages(A)
+    @test is_nested
+    @test ids == [1:N;x_ids]
+    # The order of the variables and the constraints should not matter
+    p,r = randperm(N),randperm(3N)
+    @test ParametricDAQP.detect_stages(A[r,p]) == (ids[r],true)
+    # Slack variable in all state constraints (which gets its own stage after the first one)
+    ids,is_nested = ParametricDAQP.detect_stages([A [zeros(N);-ones(2N)]])
+    @test is_nested && ids == [1;3:N+1;x_ids.+1]
+    # Two variables in each stage
+    ids,is_nested = ParametricDAQP.detect_stages(kron(A,[1.0 1.0]))
+    @test is_nested && ids == [1:N;x_ids]
+    # No structure
+    @test ParametricDAQP.detect_stages(randn(10,4)) == (ones(Int,10),true) # a single stage
+    @test ParametricDAQP.detect_stages([I(3);-I(3)]) == ([1:3;1:3],false)
+    @test ParametricDAQP.detect_stages([1.0 1 0 0; 0 1 1 0; 0 0 1 1; 1 0 0 1])[2] == false
+    @test ParametricDAQP.detect_stages(zeros(2,3))[1] == [0,0]
+
+    # MPC for which there are many explored candidates per region
+    dt,N = 0.5,8
+    A = exp([0 1 0;-1 0 0;1 0 0]*dt); B = [dt^2/2;dt;dt^3/6]
+    Φ = reduce(vcat,[A^k for k in 1:N]); Γ = zeros(nx*N,N)
+    for k in 1:N, j in 1:k
+        Γ[(k-1)*nx+1:k*nx,j] = A^(k-j)*B
+    end
+    mpQP = (H=Γ'*Γ+0.1*I(N), f=zeros(N), F=Γ'*Φ, A=[I(N);Γ;-I(N);-Γ], b=repeat([ones(N);5*ones(nx*N)],2),
+            B=[zeros(N,nx);-Φ;zeros(N,nx);Φ])
+    Θ = (lb=-4*ones(nx),ub=4*ones(nx))
+    active_sets(sol) = sort([sort(cr.AS) for cr in sol.CRs])
+    sol_ref,info_ref = ParametricDAQP.mpsolve(mpQP,Θ;opts=Dict(:verbose=>0,:detect_stages=>false))
+    sol,info = ParametricDAQP.mpsolve(mpQP,Θ;opts=Dict(:verbose=>0))
+    @test active_sets(sol) == active_sets(sol_ref)
+    @test info.status == :Solved
+    @test info.used_stages && !info_ref.used_stages
+
+    # Exploration continues as usual if the stages cannot be used
+    prob = ParametricDAQP.setup_mpp(mpQP)
+    prob,Θn,_ = ParametricDAQP.normalize_parameters(prob,Θ)
+    AS0 = ParametricDAQP.compute_AS0(prob,Θn)
+    opts = ParametricDAQP.Settings(Dict(:verbose=>0))
+    for result in (nothing, (ParametricDAQP.CriticalRegion[],(status=:WorkLimitReached,)))
+        CRs,info = ParametricDAQP.mpdaqp_explicit(prob,Θn,AS0;opts,stagewise=(;limits...)->result)
+        @test (length(CRs),info.nExplored) == (length(sol_ref.CRs),info_ref.nExplored)
+        @test info.status == :Solved && !info.used_stages
+    end
+    # Try again later if the first attempt required too much work
+    works = Int[]
+    stagewise(;t0,max_work) = (push!(works,max_work); (sol.CRs,(status=length(works) == 1 ? :WorkLimitReached : :Solved, nLPs=0, nExplored=0)))
+    CRs,info = ParametricDAQP.mpdaqp_explicit(prob,Θn,AS0;opts,stagewise,stagewise_after=1000)
+    @test length(works) == 2 && works[2] ≥ 10*works[1]
+    @test CRs === sol.CRs && info.nExplored < info_ref.nExplored
+    # Too little work
+    qp,Θqp = ParametricDAQP.get_qp(mpQP,Θ,Int[],Float64[])
+    CRs,info = ParametricDAQP.stagewise_explicit(qp,Θqp,prob,Θn,ParametricDAQP.detect_stages(mpQP.A)[1];opts,max_work=1000)
+    @test isempty(CRs) && info.status == :WorkLimitReached
+end
+
 @testset "Stage-wise exploration (stage_ids)" begin
     as_set(sol) = Set(sort(Vector{Int}(cr.AS)) for cr in sol.CRs)
     solve(mpQP,Θ;kwargs...) = ParametricDAQP.mpsolve(mpQP,Θ;opts=Dict(:verbose=>0,kwargs...))
@@ -934,7 +997,7 @@ end
     for (mpQP,nth) in [(condensed_mpc(A1,B1,6;xmax=3.0),2), (condensed_mpc(A1,B1,4;xmax=3.0,soft=true),2),
                        (condensed_mpc(A2,B2,3;xmax=4.0),4)] # (the last has degenerate tails)
         Θ = (lb=fill(-3.0,nth), ub=fill(3.0,nth))
-        sol_ref,_ = solve(mpQP[(:H,:f,:F,:A,:b,:B)],Θ)
+        sol_ref,_ = solve(mpQP[(:H,:f,:F,:A,:b,:B)],Θ;detect_stages=false)
         sol,info = solve(mpQP,Θ)
         @test info.status == :Solved
         @test length(sol.CRs) == length(sol_ref.CRs)
@@ -948,10 +1011,10 @@ end
     Ac = [0.0 0 1 0; 0 0 0 1; -2 1 -0.2 0; 1 -2 0 -0.2]
     M = exp(0.2*[Ac [0;0;1;0]; zeros(1,5)])
     mpQP, Θ = condensed_mpc(M[1:4,1:4],M[1:4,5:5],5;xmax=1.0), (lb=-ones(4), ub=ones(4))
-    @test as_set(solve(mpQP,Θ)[1]) == as_set(solve(mpQP[(:H,:f,:F,:A,:b,:B)],Θ)[1])
+    @test as_set(solve(mpQP,Θ)[1]) == as_set(solve(mpQP[(:H,:f,:F,:A,:b,:B)],Θ;detect_stages=false)[1])
 
     mpQP, Θ = condensed_mpc(A1,B1,6;xmax=3.0), (lb=[-3.0,1.0], ub=[3.0,1.0]) # fixed parameter
-    @test as_set(solve(mpQP,Θ)[1]) == as_set(solve(mpQP[(:H,:f,:F,:A,:b,:B)],Θ)[1])
+    @test as_set(solve(mpQP,Θ)[1]) == as_set(solve(mpQP[(:H,:f,:F,:A,:b,:B)],Θ;detect_stages=false)[1])
     Θ = (lb=fill(-3.0,2), ub=fill(3.0,2))
     @test solve(mpQP,Θ;time_limit=0)[2].status == :TimeLimitReached
     Θ4 = (lb=fill(-3.0,4), ub=fill(3.0,4))
