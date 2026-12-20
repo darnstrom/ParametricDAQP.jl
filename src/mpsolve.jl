@@ -6,8 +6,10 @@
 # If stage_ids are not given, stages are detected from the sparsity of the constraints and used if the problem
 # turns out to not be small (unless opts.detect_stages = false). Regions are only obtained when the last stage has been solved.
 # Hence, use detect_stages = false to get as many regions as possible if the time limit might be reached.
+# Equality constraints are eliminated before the problem is solved (unless opts.eliminate_equalities = false).
 function mpsolve(mpQP,Θ;opts=nothing, AS0 = nothing)
     opts = Settings(opts)
+    Θin = Θ
     # Hande bounds 
     Δb = Θ.ub-Θ.lb 
     if any(Δb .< -opts.eps_zero) 
@@ -57,6 +59,16 @@ function mpsolve(mpQP,Θ;opts=nothing, AS0 = nothing)
             info = (solve_time = 0, nCR = 0, nLPs = 0, nExplored = 0, used_stages = false, status=:Solved)
         end
         return Solution(prob,F,tf.scaling,tf.center,opts,info.status,symmetric), info
+    end
+
+    # Eliminate equality constraints, and solve the remaining problem
+    if(opts.eliminate_equalities && !isempty(prob.eq_ids) && isnothing(AS0) && hasproperty(mpQP,:b) && !(prob isa MPVI) &&
+       !(haskey(mpQP,:bounds_table) && !isnothing(mpQP.bounds_table)))
+        elim = eliminate_equalities(mpQP, prob.eq_ids)
+        if(!isnothing(elim))
+            sol,info = mpsolve(elim.mpQP,Θin;opts)
+            return expand_solution(sol,prob,elim,fix_ids,fix_vals,symmetric), info
+        end
     end
 
     # Exploit the stages of the constraints, if given

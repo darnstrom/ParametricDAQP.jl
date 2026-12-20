@@ -109,6 +109,7 @@ Base.@kwdef mutable struct Settings
     use_symmetry::Bool = true # Only compute half of the solution if it is symmetric (requires stage_ids)
     daqp_settings = Dict{Symbol,Any}()
     detect_stages::Bool = true # exploit stages automatically if stage_ids are not given (gives fewer regions if time_limit is reached)
+    eliminate_equalities::Bool = true
 end
 
 Settings(opts::Nothing) = Settings()
