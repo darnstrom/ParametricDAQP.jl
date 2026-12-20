@@ -533,6 +533,62 @@ end
     ParametricDAQP.DAQPBase.free_c_workspace(ws.p)
 end
 
+@testset "Bounds on linear functions over polytopes" begin
+    # is_bounded_below should agree with the minimum from an LP (also if it is close to the threshold)
+    nth = 3
+    ws = ParametricDAQP.setup_daqp_workspace(nth,50)
+    box, bbox = [I(nth) -I(nth)], ones(2nth)
+    all_correct = true
+    for k in 1:200
+        A = randn(nth,6); A ./= norm.(eachcol(A))'
+        b, c = A'*(rand(nth).-0.5) .+ 0.2*rand(), k == 1 ? zeros(nth) : 10.0^rand(-3:1)*randn(nth)
+        x,exitflag = ParametricDAQP.solve_lp(c,[box A],[bbox;b])
+        @test exitflag == 1
+        for δ in (-1,-1e-6,-1e-8,1e-8,1e-6,1), point in (nothing,x)
+            all_correct &= ParametricDAQP.is_bounded_below(ws,c,dot(c,x)+δ,box,bbox,A,b;point) == (δ < 0)
+        end
+    end
+    @test all_correct
+    # Always true for an empty set, and the LP is used if the workspace is too small
+    Ae,be = [1.0 -1; 0 0; 0 0], [-0.1,-0.1]
+    @test ParametricDAQP.is_bounded_below(ws,[0.0,1,0],0.5,box,bbox,Ae,be)
+    small = merge(ws,(A=ws.A[:,1:5],b=ws.b[1:5]))
+    @test ParametricDAQP.is_bounded_below(small,[0.0,1,0],-0.9,box,0.5*bbox,zeros(nth,0),zeros(0))
+    @test !ParametricDAQP.is_bounded_below(small,[0.0,1,0],-0.1,box,0.5*bbox,zeros(nth,0),zeros(0))
+    ParametricDAQP.DAQPBase.free_c_workspace(ws.p)
+end
+
+@testset "Infeasible pairs of constraints" begin
+    # The pairs should be the same as when each feasibility problem is solved from scratch
+    function reference(prob,Θ,ids)
+        A,B = prob isa ParametricDAQP.MPLDP ? (prob.M,prob.d) : (prob.A,prob.B)
+        Alift = [-B[1:end-1,:]' A; Θ.A' zeros(length(Θ.b),prob.n)]
+        masks = zeros(UInt64,size(B,2))
+        for i in ids, j in ids
+            sense = zeros(Cint,size(Alift,1))
+            sense[[prob.eq_ids;i;j]] .= DAQPBase.EQUALITY
+            exitflag = DAQPBase.quadprog(zeros(0,0),zeros(0),Alift,[B[end,:];Θ.b],Float64[],sense)[3]
+            (i == j || exitflag < 0) && (masks[i] |= UInt64(1) << (j-1))
+        end
+        return masks
+    end
+    n,m,nth = 4,8,2
+    for k in 1:10, singular in (false,true), eq_ids in (Int[],[2])
+        M,A = randn(n,n),randn(m,n)
+        singular && (M[:,1] .= 0)
+        # With opposite, identical, and parallel constraints
+        mpQP = (H=M'*M+(singular ? 0 : 1)*I(n), f=randn(n), F=randn(n,nth), A=[A;-A;A[1:2,:];A[3:4,:]],
+                b=[ones(2m+2);2*ones(2)], B=zeros(2m+4,nth), eq_ids=eq_ids)
+        Θ = (ub=ones(nth),lb=-ones(nth),A=ones(nth,1),b=[0.5])
+        prob = ParametricDAQP.setup_mpp(mpQP)
+        prob,Θ,_ = ParametricDAQP.normalize_parameters(prob,Θ)
+        ids = setdiff(1:2m+4,eq_ids)
+        ws = ParametricDAQP.setup_workspace(Θ,2m+4)
+        @test ParametricDAQP.get_ignore_masks(prob,Θ,UInt64,ids,ws) == reference(prob,Θ,ids)
+        DAQPBase.free_c_workspace(ws.DAQP_workspace)
+    end
+end
+
 @testset "BST certification" begin
     # Random mpQP
     n,m,nth = 6,10,3

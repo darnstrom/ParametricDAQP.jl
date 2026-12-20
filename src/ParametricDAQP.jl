@@ -1,7 +1,7 @@
 module ParametricDAQP
 
 using LinearAlgebra, DAQPBase, PolyDAQP
-using BitIntegers, ProgressMeter
+using BitIntegers, ProgressMeter, PrecompileTools
 export MPLDP
 
 include("types.jl")
@@ -14,5 +14,6 @@ include("tree.jl")
 include("treecert.jl")
 include("codegen.jl")
 include("io.jl")
+include("precompile.jl")
 
 end # module ParametricDAQP

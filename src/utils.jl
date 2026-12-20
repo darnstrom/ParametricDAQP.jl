@@ -461,8 +461,8 @@ function get_ignore_masks(mpp,Θ,UIntX,id_cands,ws)
         j >= i  && continue ## To avoid permutations and i == j
         senses[j] = senses[i] =  DAQPBase.EQUALITY
         DAQPBase.update(feas_ws,nothing,nothing,nothing,nothing,nothing,senses)
-        # Solve lifted feasibility problem in (x,θ)-space to find initial point 
-        x,_,exitflag,info= DAQPBase.quadprog(zeros(0,0),zeros(0),Alift,blift,Float64[],senses);
+        # Solve lifted feasibility problem in (x,θ)-space (only the sense changes => reuse the workspace)
+        exitflag = DAQPBase.solve(feas_ws)[3]
         ws.nLPs+=1
         if exitflag < 0  
             ignore_masks[i] |= (UIntX(1) << (j-1))

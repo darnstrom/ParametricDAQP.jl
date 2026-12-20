@@ -54,7 +54,8 @@ function get_halfplanes(CRs; tol=1e-8)
         h = hp_ids[rep[i]]
         reg2hp[facet2reg[i]][h] = @views dot(f[1:end-1], hps[h][1:end-1]) > 0 ? 1 : -1
     end
-    return hcat(hps...), reg2hp
+    # (hcat(hps...) would be compiled for each new number of halfplanes, which can take several seconds)
+    return isempty(hps) ? zeros(dim,0) : reduce(hcat,hps), reg2hp
 end
 
 # Remove halfplanes that have regions on both sides that all have the same feedback.
@@ -324,6 +325,28 @@ function solve_lp(c, A, b)
     return x, exitflag
 end
 
+# Is c'θ ≥ t for all θ in {θ : A1'θ ≤ b1, A2'θ ≤ b2}, which is contained in -1 ≤ θ ≤ 1?
+# Equivalent to comparing the minimum from solve_lp with t, but it is often enough to use a known point in the
+# set (if given), or to check if {θ : c'θ ≤ t} intersects the set (in the workspace ws, which is much cheaper
+# than setting up an LP). The LP is only solved if the minimum is close to t.
+function is_bounded_below(ws, c, t, A1, b1, A2, b2; point=nothing)
+    tol = 1e-7
+    nc, m1, m = norm(c), length(b1), 1+length(b1)+length(b2)
+    -norm(c,1) ≥ t && return true
+    !isnothing(point) && dot(c,point) < t-tol && return false
+    if nc > 1e-12 && m ≤ length(ws.b)
+        @views ws.A[:,1] .= c./nc
+        ws.b[1] = t/nc
+        ws.A[:,2:1+m1] = A1; ws.b[2:1+m1] = b1
+        ws.A[:,2+m1:m] = A2; ws.b[2+m1:m] = b2
+        is_nonempty(ws,m) || return true
+        θ = daqp_point(ws.p,length(c))
+        is_inside(θ,ws,m;tol=1e-8) && dot(c,θ) < t-tol && return false
+    end
+    x,exitflag = solve_lp(c, [A1 A2], [b1; b2])
+    return exitflag != 1 || dot(c,x) ≥ t
+end
+
 function set_sing_tol(p,tol)
     d_work = unsafe_load(Ptr{DAQPBase.Workspace}(p))
     unsafe_store!(Ptr{Cdouble}(d_work.settings+fieldoffset(DAQPBase.DAQPSettings,14)),tol)
@@ -565,31 +588,30 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
     #  - it is saturated at a limit that the output of F reaches in the intersection of the cell and region i
     #    (with clipping), or
     #  - the output of F differs by at most max_error in the intersection of the cell and region i.
-    function compatible_feedback(regs, cell, wits)
+    # (w is a workspace that is used for the feasibility problems)
+    function compatible_feedback(regs, cell, wits, w)
         (clipping || max_error > 0) || return 0
         ids = findall(regs)
         cands = sort(unique(fb_ids[ids]), by = f->-count(==(f),view(fb_ids,ids)))
         nth, nz = size(hps,1)-1, size(fbs[1],2)
         Acell = reduce(hcat,[sgn*hps[1:nth,h] for (h,sgn) in cell]; init=zeros(nth,0))
         bcell = Float64[sgn*hps[end,h] for (h,sgn) in cell]
-        function lp_min(c,i) # min c'θ over cell ∩ region i
-            x,exitflag = solve_lp(c, [Acell CRs[i].Ath], [bcell; CRs[i].bth])
-            return exitflag == 1 ? dot(c,x) : Inf
-        end
+        # Is c'θ ≥ t in cell ∩ region i?
+        is_above(c,t,i) = is_bounded_below(w, c, t, Acell, bcell, CRs[i].Ath, CRs[i].bth; point=get(wits,i,nothing))
         # Is output k of F compatible with region i?
         function compatible_output(F,i,k,tol)
             G = CRs[i].z
             norm(F[:,k]-G[:,k],Inf) ≤ fb_tol && return true
             if clipping && norm(G[1:end-1,k],Inf) ≤ fb_tol
                 if abs(G[end,k]-lims[k,2]) ≤ fb_tol # upper limit
-                    return lp_min(F[1:end-1,k],i) + F[end,k] ≥ lims[k,2] - max(1e-8,tol)
+                    return is_above(F[1:end-1,k], lims[k,2]-max(1e-8,tol)-F[end,k], i)
                 elseif abs(G[end,k]-lims[k,1]) ≤ fb_tol # lower limit
-                    return -lp_min(-F[1:end-1,k],i) + F[end,k] ≤ lims[k,1] + max(1e-8,tol)
+                    return is_above(-F[1:end-1,k], F[end,k]-lims[k,1]-max(1e-8,tol), i)
                 end
             end
             tol > 0 || return false
             d = F[:,k]-G[:,k]
-            return -lp_min(-d[1:end-1],i) + d[end] ≤ tol && lp_min(d[1:end-1],i) + d[end] ≥ -tol
+            return is_above(-d[1:end-1], d[end]-tol, i) && is_above(d[1:end-1], -d[end]-tol, i)
         end
         is_compatible(fid,tol) = all(fb_ids[i] == fid || all(k->compatible_output(fbs[fid],i,k,tol),1:nz) for i in ids)
 
@@ -609,10 +631,10 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
         return isnothing(k) ? 0 : cands[k]
     end
     # compatible_feedback for the child on a given side (1: above, 2: below) of the split of a node
-    function check_leaf(split, branches, side)
+    function check_leaf(split, branches, side, w)
         hp_id, regs, wits = split
         (isempty(hp_id) || length(get_fbid(regs[side])) ≤ 1) && return 0
-        return compatible_feedback(regs[side], branches ∪ [(hp_id, side == 1 ? -1 : 1)], wits[side])
+        return compatible_feedback(regs[side], branches ∪ [(hp_id, side == 1 ? -1 : 1)], wits[side], w)
     end
     # Start exploration
     hp_list, jump_list = Int[0],Int[0]
@@ -639,9 +661,12 @@ function build_tree(sol::Solution; daqp_settings = nothing, verbose=1, max_reals
         end
         # Check in parallel if one feedback can be used for all regions in the new nodes
         leaf_checks = zeros(Int,2,length(batch))
+        ws_pool = Channel{Int}(nt); foreach(k->put!(ws_pool,k), 1:nt)
         Threads.@threads for k in eachindex(leaf_checks)
             side, b = mod1(k,2), cld(k,2)
-            leaf_checks[k] = check_leaf(splits[b], batch[b][2], side)
+            id = take!(ws_pool)
+            leaf_checks[k] = check_leaf(splits[b], batch[b][2], side, ws[id])
+            put!(ws_pool,id)
         end
         for (b, ((reg_ids, branches, self_id, _), split)) in enumerate(zip(batch, splits))
             hp_id, (new_nregs, new_pregs), (wneg, wpos) = split
