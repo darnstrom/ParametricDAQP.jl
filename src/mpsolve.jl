@@ -3,6 +3,9 @@
 # If mpQP contains stage_ids (the stage of each constraint), the explicit solution is built stage by stage,
 # which is often much faster for MPC problems. For MPC, the stage of a constraint should be the last control
 # move that it depends on. (Other stage_ids give the same solution, but less efficiently.)
+# If stage_ids are not given, stages are detected from the sparsity of the constraints and used if the problem
+# turns out to not be small (unless opts.detect_stages = false). Regions are only obtained when the last stage has been solved.
+# Hence, use detect_stages = false to get as many regions as possible if the time limit might be reached.
 function mpsolve(mpQP,Θ;opts=nothing, AS0 = nothing)
     opts = Settings(opts)
     # Hande bounds 
@@ -33,13 +36,13 @@ function mpsolve(mpQP,Θ;opts=nothing, AS0 = nothing)
     prob, Θ, tf = normalize_parameters(prob,Θ)
     if(isnothing(prob)) # Θ makes the problem trivially infeasible
         @warn "The parameter region of interest is empty"
-        F,info = CriticalRegion[], (solve_time = 0, nCR = 0, nLPs = 0, nExplored = 0,status=:EmptyParameterRegion)
+        F,info = CriticalRegion[], (solve_time = 0, nCR = 0, nLPs = 0, nExplored = 0, used_stages = false, status=:EmptyParameterRegion)
     end
 
     # Unconstrained case
     if(length(prob.norm_factors) == 0)
         if prob isa MPQP # unconstrained + singular => unbounded
-            F,info = CriticalRegion[], (solve_time = 0, nCR = 0, nLPs = 0, nExplored = 0,status=:Unbounded)
+            F,info = CriticalRegion[], (solve_time = 0, nCR = 0, nLPs = 0, nExplored = 0, used_stages = false, status=:Unbounded)
         else
             nth = prob.n_theta
             if(!isempty(Θ.ub))
@@ -48,16 +51,23 @@ function mpsolve(mpQP,Θ;opts=nothing, AS0 = nothing)
                 A,b =copy(Θ.A),copy(Θ.b)
             end
             F = CriticalRegion[CriticalRegion(Int[],A,b,prob.HinvF,zeros(nth+1,0),zeros(nth))]
-            info = (solve_time = 0, nCR = 0, nLPs = 0, nExplored = 0, status=:Solved)
+            info = (solve_time = 0, nCR = 0, nLPs = 0, nExplored = 0, used_stages = false, status=:Solved)
         end
         return Solution(prob,F,tf.scaling,tf.center,opts,info.status), info
     end
 
     # Exploit the stages of the constraints, if given
-    if(isnothing(AS0) && hasproperty(mpQP,:stage_ids) && !isnothing(mpQP.stage_ids) &&
-       hasproperty(mpQP,:b) && prob isa MPLDP)
-        sol = stagewise_explicit(get_qp(mpQP,Θ0,fix_ids,fix_vals)..., prob, Θ, mpQP.stage_ids; opts)
-        isnothing(sol) || return Solution(prob,sol[1],tf.scaling,tf.center,opts,sol[2].status), sol[2]
+    stagewise = nothing
+    if(isnothing(AS0) && hasproperty(mpQP,:b) && prob isa MPLDP)
+        if(hasproperty(mpQP,:stage_ids) && !isnothing(mpQP.stage_ids))
+            sol = stagewise_explicit(get_qp(mpQP,Θ0,fix_ids,fix_vals)..., prob, Θ, mpQP.stage_ids; opts)
+            isnothing(sol) || return Solution(prob,sol[1],tf.scaling,tf.center,opts,sol[2].status), sol[2]
+        elseif(opts.detect_stages && isempty(prob.eq_ids))
+            stage_ids, is_nested = detect_stages(mpQP.A)
+            if(is_nested && maximum(stage_ids) > 1) # (used in mpdaqp_explicit if the problem is not small)
+                stagewise = (;limits...)->stagewise_explicit(get_qp(mpQP,Θ0,fix_ids,fix_vals)..., prob, Θ, stage_ids; opts, limits...)
+            end
+        end
     end
 
     # Compute AS0 and start
@@ -65,14 +75,16 @@ function mpsolve(mpQP,Θ;opts=nothing, AS0 = nothing)
         AS0 = compute_AS0(prob,Θ)
     end
     if(isnothing(AS0))
-        F,info = CriticalRegion[], (solve_time = 0, nCR = 0, nLPs = 0, nExplored = 0,status=:NoFeasibleParameter)
+        F,info = CriticalRegion[], (solve_time = 0, nCR = 0, nLPs = 0, nExplored = 0, used_stages = false, status=:NoFeasibleParameter)
     else # Where the magic happens
-        F,info = mpdaqp_explicit(prob,Θ,AS0;opts)
+        F,info = mpdaqp_explicit(prob,Θ,AS0;opts,stagewise)
     end
     return Solution(prob,F,tf.scaling,tf.center,opts,info.status), info
 end
 ## Method based on combinatorial adjacency 
-function mpdaqp_explicit(prob,Θ,AS0;opts = Settings())
+# stagewise (optional) is a function that solves the same problem stage by stage, within given limits. This is normally faster
+# if the problem is not small, so it is called when the number of explored candidates reaches stagewise_after.
+function mpdaqp_explicit(prob,Θ,AS0;opts = Settings(), stagewise=nothing, stagewise_after=10_000)
     time_limit = opts.time_limit*1e9;
     status = :Solved
     t0  = time_ns()
@@ -118,6 +130,19 @@ function mpdaqp_explicit(prob,Θ,AS0;opts = Settings())
             break
         end
 
+        # Switch to stage-wise exploration. If it requires too much work: continue as usual, and try again later
+        nexp = length(ws.explored)
+        if(!isnothing(stagewise) && nexp ≥ stagewise_after)
+            opts.verbose > 0 && println("\nTrying to exploit stages")
+            sol = stagewise(;t0, max_work=100*nexp)
+            if(!isnothing(sol) && sol[2].status == :Solved)
+                DAQPBase.free_c_workspace(ws.DAQP_workspace)
+                CRs, info = sol
+                return CRs, merge(info, (nLPs=info.nLPs+ws.nLPs, nExplored=info.nExplored+nexp))
+            end
+            isnothing(sol) ? (stagewise = nothing) : (stagewise_after = 10*nexp)
+        end
+
         while(length(ws.S) < opts.chunk_size && !isempty(ws.Sdown)) # First try to move down...
             explore_supersets(pop!(ws.Sdown),ws,id_cands,ws.S,ignore_masks)
         end
@@ -142,7 +167,7 @@ function mpdaqp_explicit(prob,Θ,AS0;opts = Settings())
     solve_time = (time_ns()-t0)/1e9
     opts.verbose>0 && print_final(ws)
     return ws.F, (solve_time = solve_time, nCR = length(ws.F), 
-                  nLPs = ws.nLPs, nExplored = length(ws.explored),
+                  nLPs = ws.nLPs, nExplored = length(ws.explored), used_stages = false,
                   status=status)
 end
 ## Check if optimal

@@ -107,6 +107,7 @@ Base.@kwdef mutable struct Settings
     postcheck_rank::Bool = true
     lowdim_tol::Float64 = 1e-12
     daqp_settings = Dict{Symbol,Any}()
+    detect_stages::Bool = true # exploit stages automatically if stage_ids are not given (gives fewer regions if time_limit is reached)
 end
 
 Settings(opts::Nothing) = Settings()

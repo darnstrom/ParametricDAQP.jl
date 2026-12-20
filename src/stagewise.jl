@@ -1,4 +1,5 @@
-## Stage-wise exploration, used by mpsolve when the mpQP contains stage_ids
+## Stage-wise exploration, used by mpsolve when the mpQP contains stage_ids, or when stages are detected and the
+## problem is not small
 #
 # Let stage_ids[i] be the stage of constraint i, and partition the variables accordingly: z = (z₁,...,z_N).
 # The k:th tail problem is the mpQP in (zₖ,...,z_N) that has (θ,z₁,...,zₖ₋₁) as parameters. From the principle of
@@ -24,6 +25,29 @@ function get_stages(A, stage_ids)
     levels = sort(unique(var_stages))
     var_stages = [searchsortedfirst(levels,s) for s in var_stages]
     return var_stages, [maximum(var_stages[view(nz,i,:)]; init=0) for i in 1:m]
+end
+
+# Detect the stages of the constraints A*z ≤ b. In MPC, variables of earlier stages are part of more constraints. The
+# variables are, hence, sorted by the number of (general) constraints that they are part of, where variables that are part
+# of the same constraints have the same stage. The stage of a constraint is the last stage of its variables.
+# Also returns if the stages are nested, i.e., if most general constraints involve all variables up to their stage, as for state
+# constraints in MPC. Otherwise, it might be much slower to use the stages.
+function detect_stages(A)
+    m,n = size(A)
+    tol = [1e-10*maximum(abs,view(A,i,:);init=0.0) for i in 1:m]
+    nz = [abs(A[i,j]) > tol[i] for i in 1:m, j in 1:n]
+    general = findall(i -> count(view(nz,i,:)) > 1, 1:m)
+    nzg = nz[general,:]
+    counts, counts_all = vec(sum(nzg,dims=1)), vec(sum(nz,dims=1)) # (bounds are only used to separate variables)
+    var_stages, stage, prev = zeros(Int,n), 0, 0
+    for j in sortperm(collect(zip(counts,counts_all)), rev=true) # (stable => the given order is used for ties)
+        same = prev > 0 && counts[j] > 0 && counts_all[j] == counts_all[prev] && view(nzg,:,j) == view(nzg,:,prev)
+        same || (stage += 1)
+        var_stages[j], prev = stage, j
+    end
+    stage_ids = [maximum(var_stages[view(nz,i,:)]; init=0) for i in 1:m]
+    n_nested = count(i -> count(view(nz,i,:)) == count(≤(stage_ids[i]),var_stages), general)
+    return stage_ids, !isempty(general) && 2*n_nested ≥ length(general)
 end
 
 # Upper bounds on slack variables at the optimum, where a slack s is only part of the objective through its
@@ -219,34 +243,46 @@ end
 
 # Find the optimal active sets that are given by tails (from the previous tail problem) ∪ heads, where the heads
 # contain constraints in hrows, and Jh are the variables that are added compared with the previous problem
-function solve_stage(prob, Θ, A, tails, hrows, Jh, never_active, opts, tlimit; is_last=false)
+# max_work limits the number of tested sets + the number of solved LPs
+function solve_stage(prob, Θ, A, tails, hrows, Jh, never_active, opts, tlimit; is_last=false, max_work=typemax(Int))
     heads = head_sets(A[hrows,Jh], length(Jh))
     At = is_last ? nothing : permutedims(A ./ norm.(eachrow(A))) # (normalized rows)
     # LICQ requires that (number of added constraints) + length(head) ≤ length(Jh)
     items = [(tail, view(heads,1:searchsortedlast(length.(heads),length(Jh)-n))) for (tail,n) in tails]
 
+    nExplored = sum(length(hs) for (_,hs) in items)
+    nExplored > max_work && return CriticalRegion[], Tuple{Vector{Int},Vector{Int}}[], (nLPs=0, nExplored=0, status=:WorkLimitReached)
+
     found = [Tuple{Vector{Int},Vector{Int}}[] for _ in items]
+    regions = [CriticalRegion[] for _ in items] # (stored per item => the order does not depend on the threads)
     wss = [setup_workspace(Θ, size(A,1); opts) for _ in 1:Threads.nthreads()]
-    next, nCR = Threads.Atomic{Int}(1), Threads.Atomic{Int}(0)
+    next, nCR, work = Threads.Atomic{Int}(1), Threads.Atomic{Int}(0), Threads.Atomic{Int}(nExplored)
     Threads.@threads for ws in wss
-        while time_ns() ≤ tlimit && !(is_last && nCR[] > opts.region_limit)
+        while time_ns() ≤ tlimit && !(is_last && nCR[] > opts.region_limit) && work[] ≤ max_work
             c = Threads.atomic_add!(next,1)
             c ≤ length(items) || break
+            nLPs0 = ws.nLPs
+            ws.F = regions[c]
             test_heads!(found[c], ws, prob, items[c]..., hrows, opts, At, never_active)
             Threads.atomic_add!(nCR, length(found[c]))
+            Threads.atomic_add!(work, ws.nLPs-nLPs0)
         end
     end
-    status = next[] > length(items) ? :Solved : time_ns() > tlimit ? :TimeLimitReached : :RegionLimitReached
+    status = next[] > length(items) ? :Solved : time_ns() > tlimit ? :TimeLimitReached :
+        work[] > max_work ? :WorkLimitReached : :RegionLimitReached
 
-    CRs, nLPs = reduce(vcat, [ws.F for ws in wss]), sum(ws.nLPs for ws in wss)
+    CRs, nLPs = reduce(vcat, regions), sum(ws.nLPs for ws in wss)
     foreach(ws -> DAQPBase.free_c_workspace(ws.DAQP_workspace), wss)
-    return CRs, reduce(vcat,found), (nLPs=nLPs, nExplored=sum(length(hs) for (_,hs) in items), status=status)
+    return CRs, reduce(vcat,found), (nLPs=nLPs, nExplored=nExplored, status=status)
 end
 
-# Returns nothing if the stage-wise exploration is not applicable
+# Number of subsets with at most k of n elements
+n_subsets(n,k) = sum(prod((n-i+1)/i for i in 1:j; init=1.0) for j in 0:min(n,k))
+
+# Returns nothing if the stage-wise exploration is not applicable. The status is WorkLimitReached if the number of tested
+# sets + the number of solved LPs exceeds max_work.
 # (qp has fields H,f,F,A,b,B, and prob is the corresponding normalized problem with parameters in Θn)
-function stagewise_explicit(qp, Θ, prob::MPLDP, Θn, stage_ids; opts=Settings())
-    t0 = time_ns()
+function stagewise_explicit(qp, Θ, prob::MPLDP, Θn, stage_ids; opts=Settings(), t0=time_ns(), max_work=typemax(Int))
     tlimit = t0 + opts.time_limit*1e9
     m,n = size(qp.A)
     length(stage_ids) == m || throw(ArgumentError("stage_ids should have one element per constraint ($m)"))
@@ -254,7 +290,7 @@ function stagewise_explicit(qp, Θ, prob::MPLDP, Θn, stage_ids; opts=Settings()
     N = maximum(var_stages)
     (N == 1 || !isempty(prob.eq_ids) || any(==(0),con_stages)) && return nothing
     # The number of heads explodes if a stage has too many variables and constraints
-    nheads(k) = (nc = count(==(k),con_stages); sum(prod((nc-i+1)/i for i in 1:j; init=1.0) for j in 0:min(nc,count(==(k),var_stages))))
+    nheads(k) = n_subsets(count(==(k),con_stages), count(==(k),var_stages))
     any(k -> nheads(k) > 1e5, 1:N) && return nothing
 
     zlb, zub = fill(-1e30,n), fill(1e30,n)
@@ -292,9 +328,15 @@ function stagewise_explicit(qp, Θ, prob::MPLDP, Θn, stage_ids; opts=Settings()
         end
         pos = zeros(Int,m); pos[rows] = 1:length(rows)
         Jh = findall(==(k),var_stages[J])
+        # (the number of extensions can explode if many constraints are degenerate)
+        if sum(n_subsets(length(rs),length(Jh)) for (_,rs) in ASs; init=0.0) > max_work-nExplored-nLPs
+            CRs, status = CriticalRegion[], :WorkLimitReached
+            break
+        end
         tails = extend_tails([(pos[AS],pos[rs]) for (AS,rs) in ASs], length(Jh))
         hrows = pos[findall(i -> con_stages[i] == k && !never_active[i], 1:m)]
-        CRs, found, info = solve_stage(probk, Θk, A, tails, hrows, Jh, never_active[rows], optsk, tlimit; is_last=k==1)
+        CRs, found, info = solve_stage(probk, Θk, A, tails, hrows, Jh, never_active[rows], optsk, tlimit;
+                                       is_last=k==1, max_work=max_work-nExplored-nLPs)
         nLPs += info.nLPs; nExplored += info.nExplored
         ASs = [(rows[AS],rows[rs]) for (AS,rs) in found]
         opts.verbose > 0 && println("Stage $k: $(length(ASs)) active sets ($(size(Θk.A,1)) parameters)")
@@ -304,7 +346,7 @@ function stagewise_explicit(qp, Θ, prob::MPLDP, Θn, stage_ids; opts=Settings()
             break
         end
     end
-    return CRs, (solve_time=(time_ns()-t0)/1e9, nCR=length(CRs), nLPs=nLPs, nExplored=nExplored, status=status)
+    return CRs, (solve_time=(time_ns()-t0)/1e9, nCR=length(CRs), nLPs=nLPs, nExplored=nExplored, used_stages=true, status=status)
 end
 
 # The data of an mpQP (with a fixed order of the fields) where the parameters in fix_ids are fixed to fix_vals
