@@ -427,9 +427,11 @@ function compute_AS0(mpLDP::MPLDP,Θ)
     # Center in box is zero -> dtot = d[end,:]
     senses = zeros(Cint,size(mpLDP.d,2)+length(Θ.b));
     senses[mpLDP.eq_ids] .= DAQPBase.EQUALITY
+    # (an empty Hessian might give zero multipliers when there are equality constraints)
+    H, f = Matrix{Float64}(I,mpLDP.n,mpLDP.n), zeros(mpLDP.n)
 
     if(isempty(Θ.A) || all(Θ.b .>= 0)) # Check if origin is feasible
-        _,_,exitflag,info= DAQPBase.quadprog(zeros(0,0),zeros(0),mpLDP.M,mpLDP.d[end,:],Float64[], senses);
+        _,_,exitflag,info= DAQPBase.quadprog(H,f,mpLDP.M,mpLDP.d[end,:],Float64[], senses);
         exitflag == 1 && return mpLDP.eq_ids ∪ findall(abs.(info.λ).> 0)
     end
 
@@ -439,7 +441,7 @@ function compute_AS0(mpLDP::MPLDP,Θ)
         @warn "There is no parameter that makes the problem feasible"
         return nothing
     end
-    _,_,exitflag,info= DAQPBase.quadprog(zeros(0,0),zeros(0),mpLDP.M,mpLDP.d'*[θ;1],Float64[],senses);
+    _,_,exitflag,info= DAQPBase.quadprog(H,f,mpLDP.M,mpLDP.d'*[θ;1],Float64[],senses);
     return mpLDP.eq_ids ∪ findall(abs.(info.λ).> 0)
 end
 function compute_AS0(mpp::Union{MPQP,MPVI},Θ)

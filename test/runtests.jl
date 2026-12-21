@@ -1026,6 +1026,11 @@ end
         λ = zeros(m); λ[cr.AS] = cr.lam'*[θ;1]
         @test isapprox(λ, info_daqp.λ, atol=1e-6)
     end
+    # Without the elimination, when inequality constraints are active at the initial parameter
+    mpQP = merge(mpQP,(f=fill(10.0,length(mpQP.f)),))
+    sol,_ = ParametricDAQP.mpsolve(mpQP,Θ)
+    sol_ref,_ = ParametricDAQP.mpsolve(mpQP,Θ;opts=Dict(:eliminate_equalities=>false))
+    @test Set(cr.AS for cr in sol.CRs) == Set(cr.AS for cr in sol_ref.CRs)
     # Stages can be used after the elimination
     mpQP,Θ = mpc(4,6)
     sol,info = ParametricDAQP.mpsolve(mpQP,Θ)
