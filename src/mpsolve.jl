@@ -345,7 +345,7 @@ function compute_λ(ws,prob::MPQP,opts)
     Q *= 1.0 # (to get explicit representation of Q) TODO: do inplace with lmul!
     Y,Z = Q[:,1:ws.nAS], Q[:,ws.nAS+1:end]
 
-    Hr = Z'*prob.H*Z
+    Hr = Symmetric(Z'*prob.H*Z) # (cholesky otherwise fails because of rounding errors)
     C = cholesky(Hr,check=false)
     if(!is_nonsingular(C,Hr))
         return false,true# do not explore up, explore down

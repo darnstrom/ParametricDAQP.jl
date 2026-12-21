@@ -1346,6 +1346,14 @@ end
                 b=[rand(rng,m).+0.1+vec(sum(abs,B,dims=2));3*ones(2n)], B=[B;zeros(2n,nth)])
         @test is_covered(ParametricDAQP.mpsolve(mpQP,Θ)[1])
     end
+    for (n,nth) in ((3,2),(4,3),(6,2)), k in 1:5 # (singular)
+        M,A,B = randn(rng,n,n-1),randn(rng,m,n),0.2*randn(rng,m,nth)
+        mpQP = (H=M*M', f=randn(rng,n), F=randn(rng,n,nth), A=[A;I(n);-I(n)],
+                b=[rand(rng,m).+0.1+vec(sum(abs,B,dims=2));5*ones(2n)], B=[B;zeros(2n,nth)])
+        sol,_ = ParametricDAQP.mpsolve(mpQP,(lb=-ones(nth),ub=ones(nth)))
+        CRs = ParametricDAQP.get_critical_regions(sol)
+        @test all(!isempty(pointlocation(2*rand(rng,nth).-1,CRs)) for _ in 1:200)
+    end
     # Rounding errors can make the pivots positive for singular Hessians
     for _ in 1:200
         M = randn(rng,n,n-1)
