@@ -289,6 +289,17 @@ end
 # Number of subsets with at most k of n elements
 n_subsets(n,k) = sum(prod((n-i+1)/i for i in 1:j; init=1.0) for j in 0:min(n,k))
 
+# Use parameters in [-1,1], and scale the variables and the constraints, since the tolerances otherwise depend on the units.
+# (Only active sets are given by the tail problems => nothing has to be scaled back)
+function scale_qp(qp, Θ)
+    center, width = (Θ.lb+Θ.ub)/2, (Θ.ub-Θ.lb)/2
+    sx = [h > 0 ? 1/sqrt(h) : 1.0 for h in diag(qp.H)]
+    A = qp.A.*sx'
+    sr = [(s = norm(a); s > 0 ? 1/s : 1.0) for a in eachrow(A)]
+    return (H=sx.*qp.H.*sx', f=sx.*(qp.f+qp.F*center), F=sx.*qp.F.*width',
+            A=sr.*A, b=sr.*(qp.b+qp.B*center), B=sr.*qp.B.*width')
+end
+
 # Returns nothing if the stage-wise exploration is not applicable. The status is WorkLimitReached if the number of tested
 # sets + the number of solved LPs exceeds max_work.
 # (qp has fields H,f,F,A,b,B, and prob is the corresponding normalized problem with parameters in Θn)
@@ -297,6 +308,7 @@ function stagewise_explicit(qp, Θ, prob::MPLDP, Θn, stage_ids; opts=Settings()
     tlimit = t0 + opts.time_limit*1e9
     m,n = size(qp.A)
     length(stage_ids) == m || throw(ArgumentError("stage_ids should have one element per constraint ($m)"))
+    qp, Θ = scale_qp(qp, Θ), Θn
     var_stages, con_stages = get_stages(qp.A, stage_ids)
     N = maximum(var_stages)
     (N == 1 || !isempty(prob.eq_ids) || any(==(0),con_stages)) && return nothing

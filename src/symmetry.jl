@@ -4,17 +4,15 @@
 # center θc of the parameter set and the solution zc at θc without constraints: z(2θc-θ) = 2zc - z(θ).
 # The tree then only has to contain half of the parameter set, since other parameters can be mirrored.
 
-# The solution is symmetric if each constraint g'y ≤ c, where y = (x,θ) and the unconstrained solution is x = 0, has a
+# The solution is symmetric if each constraint g'y ≤ c, where y = (θ,x) and the unconstrained solution is x = 0, has a
 # mirrored constraint -g'y ≤ c. Constraints without a mirrored one have to be inactive for all feasible y.
 # Returns the index of the mirrored constraint for each constraint (0 if there is none, or if it is already the mirror
 # of a copy of the constraint, which then gives the same regions), or nothing if the solution is not symmetric.
 # (prob and Θ are normalized such that the center of the parameter set is the origin)
 function mirrored_constraints(prob::Union{MPLDP,MPVI}, Θ; tol=1e-9)
-    X = prob isa MPLDP ? prob.M : prob.A
-    (isempty(Θ.ub) || size(X,1) != size(prob.d,2)) && return nothing
-    nx, nth = size(X,2), size(prob.d,1)-1
-    G = [[X'; -prob.d[1:nth,:]] [zeros(nx,size(Θ.A,2)); Θ.A]]
-    c = [prob.d[end,:]; Θ.b]
+    (isempty(Θ.ub) || size(prob.A,1) != size(prob.d,2)) && return nothing
+    G, nth = lifted_constraints(prob,Θ)[1]', size(prob.d,1)-1
+    c = [prob.d[end,:].*prob.norm_factors; Θ.b]
     is_equality = in(prob.eq_ids).(eachindex(c))
     s = [max(norm(g),1e-12) for g in eachcol(G)]
     G, c = G./s', c./s
@@ -27,14 +25,14 @@ function mirrored_constraints(prob::Union{MPLDP,MPVI}, Θ; tol=1e-9)
         j = findfirst(j -> mirror[j] == 0 && same(i,j,-1,1), eachindex(c))
         isnothing(j) || ((mirror[i], mirror[j]) = (j, i); continue)
         any(j -> same(i,j,-1,1) || (is_equality[i] && same(i,j,1,-1)), eachindex(c)) && continue
-        (!is_equality[i] && is_never_active(G,c,is_equality,i,nx)) || return nothing
+        (!is_equality[i] && is_never_active(G,c,is_equality,i,nth)) || return nothing
     end
     return [j ≤ size(prob.d,2) ? j : 0 for j in mirror[axes(prob.d,2)]]
 end
 mirrored_constraints(prob::MPQP, Θ) = nothing # (the solution might not be unique)
 
-function is_never_active(G, c, is_equality, i, nx)
-    box = [zeros(nx,size(G,1)-nx); I(size(G,1)-nx)]
+function is_never_active(G, c, is_equality, i, nth)
+    box = [I(nth); zeros(size(G,1)-nth,nth)]
     A = [G -G[:,is_equality] box -box]
     y, exitflag = solve_lp(-G[:,i], A, [c; -c[is_equality]; ones(2*size(box,2))])
     return exitflag == 1 && dot(G[:,i],y) < c[i]-1e-6

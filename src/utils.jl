@@ -69,7 +69,7 @@ function setup_mpp(mpp;normalize=true, fix_ids=Int[],fix_vals=zeros(0))
     # H is symmetric -> Either MPQP or MPLDP
     H = (mpp.H+mpp.H')/2
     R = cholesky(H, check=false)
-    if(!issuccess(R)) # Cannot formulate as an LDP => return MPQP
+    if(!is_nonsingular(R,H)) # Cannot formulate as an LDP => return MPQP
         return MPQP(H,Matrix(F'),A,Matrix(B'),nth,n,bnd_tbl,ones(m),eq_ids,n-rank(H),out_inds,zlims)
     end
 
@@ -98,7 +98,34 @@ function setup_mpp(mpp;normalize=true, fix_ids=Int[],fix_vals=zeros(0))
     RinvV = RinvV[:,out_inds]
     MM = M*M'
     M = M[ms+1:end,:] # Remove rows for simple constraints 
-    return MPLDP(M*M', M, MRt, RinvV, d, nth, n, bnd_tbl, norm_factors, eq_ids,zlims)
+    return MPLDP(M*M', M, MRt, RinvV, d, nth, n, bnd_tbl, norm_factors, eq_ids,zlims, A, Matrix(B'))
+end
+
+# Is H = R'R nonsingular? (rounding errors can make the pivots positive for a singular H)
+# If D is diagonal such that DHD has ones on the diagonal, λmin(DHD) ≥ 1/tr((DHD)⁻¹) = 1/‖(R.U*D)⁻¹‖²
+is_nonsingular(R,H) = issuccess(R) && sum(abs2, sqrt.(diag(H)).*inv(R.U)) < 1e13
+
+# The constraints A z ≤ B'*[θ;1] and Θ.A'*θ ≤ Θ.b as G*[θ;z̃] ≤ g, where z̃ is z scaled such that the elements in G are of
+# similar size. (The tolerances in DAQP are otherwise too large for some units)
+function lifted_constraints(prob, Θ)
+    nth, n = size(prob.B,1)-1, size(prob.A,2)
+    G = [-prob.B[1:nth,:]' prob.A]
+    sr, sz = ones(size(G,1)), ones(nth+n)
+    for _ in 1:10
+        E = abs.(sr.*G.*sz')
+        r, c = maximum(E,dims=2;init=0.0), maximum(E,dims=1;init=0.0)
+        for i in eachindex(sr) r[i] > 0 && (sr[i] /= sqrt(r[i])) end
+        for j in nth+1:nth+n c[j] > 0 && (sz[j] /= sqrt(c[j])) end
+    end
+    return [G.*sz'; Θ.A' zeros(size(Θ.A,2),n)], [prob.B[end,:]; Θ.b]
+end
+# A feasible θ in the box (nothing if there is none)
+function feasible_parameter(prob, Θ, senses)
+    G, g = lifted_constraints(prob,Θ)
+    nb = length(Θ.ub)
+    box = [I(nb) zeros(nb,size(G,2)-nb)]
+    x,_,exitflag,_ = DAQPBase.quadprog(zeros(0,0),zeros(0),[G; box; -box],[g; Θ.ub; -Θ.lb],Float64[],[senses; zeros(Cint,2nb)])
+    return exitflag == 1 ? x[1:prob.n_theta] : nothing
 end
 
 ## Normalize parameters to -1 ≤ θ ≤ 1
@@ -114,6 +141,10 @@ function normalize_parameters(prob::Union{MPLDP,MPVI},Θ;eps_zero=1e-12)
     for i in 1:nth
         prob.d[i,:] *= norm_factors[i];
         prob.HinvF[i,:] *= norm_factors[i];
+    end
+    for X in (prob isa MPVI ? (prob.B,prob.F) : (prob.B,))
+        X[end:end,:] += center'*X[1:end-1,:];
+        X[1:end-1,:] .*= norm_factors;
     end
 
     Ath = haskey(Θ,:A) ? Θ.A : zeros(nth,0);
@@ -309,11 +340,11 @@ function extract_CR(ws,prob)
     # Extract regions/solution
     if(ws.opts.store_regions)
         if(ws.opts.remove_redundant)
-            ccall((:daqp_deactivate_constraints,DAQPBase.libdaqp),Cvoid,(Ptr{Cvoid},),ws.DAQP_workspace);
-            Ath,bth = minrep(ws.DAQP_workspace); 
+            ids = nonredundant_constraints(ws)
         else
-            Ath,bth = ws.Ath[:,1:ws.m],ws.bth[1:ws.m];
+            ids = findall(!=(DAQPBase.IMMUTABLE),ws.sense[1:ws.m]) # (constant, or multipliers of equality constraints)
         end
+        Ath,bth = ws.Ath[:,ids],ws.bth[ids]
         x,λ = extract_solution(AS,prob,ws)
     else
         Ath,bth = zeros(prob.n_theta,0), zeros(0)
@@ -321,6 +352,43 @@ function extract_CR(ws,prob)
     end
 
     return CriticalRegion(AS,Ath,bth,x,λ,θ)
+end
+## Constraints that are needed to describe the region
+# As minrep in PolyDAQP, but DAQP can incorrectly report infeasibility for thin regions => constraints are only removed if
+# they are proven to be redundant, after trying again with a lower tolerance
+function nonredundant_constraints(ws)
+    p, m = ws.DAQP_workspace, ws.m
+    sing_tol = unsafe_load(Ptr{DAQPBase.DAQPSettings}(unsafe_load(Ptr{DAQPBase.Workspace}(p)).settings)).sing_tol
+    deactivate() = ccall((:daqp_deactivate_constraints,DAQPBase.libdaqp),Cvoid,(Ptr{Cvoid},),p)
+    deactivate()
+    redundant = [ws.sense[i] == DAQPBase.IMMUTABLE for i in 1:m]
+    decided = copy(redundant)
+    for i in 1:m
+        decided[i] && continue
+        exitflag, proven = 0, false
+        for tol in (sing_tol,min(sing_tol,1e-15))
+            ws.sense[i] = DAQPBase.EQUALITY
+            set_sing_tol(p,tol)
+            ccall((:reset_daqp_workspace,DAQPBase.libdaqp),Cvoid,(Ptr{Cvoid},),p)
+            ccall((:daqp_add_constraint,DAQPBase.libdaqp),Cint,(Ptr{Cvoid},Cint,Float64),p,i-1,1.0)
+            exitflag = ccall((:daqp_ldp,DAQPBase.libdaqp),Int32,(Ptr{Cvoid},),p)
+            proven = exitflag == -1 && is_infeasibility_proven(p,ws.Ath,ws.bth;eq=i)
+            (exitflag != -1 || proven) && break
+            deactivate()
+        end
+        set_sing_tol(p,sing_tol)
+        redundant[i] = proven
+        if exitflag == 1 # all active constraints are also nonredundant
+            d_work = unsafe_load(Ptr{DAQPBase.Workspace}(p))
+            decided[unsafe_wrap(Vector{Cint},d_work.WS,d_work.n_active).+1] .= true
+        end
+        deactivate()
+        ws.sense[i] = proven ? DAQPBase.IMMUTABLE : 0 # (immutable => ignored henceforth)
+    end
+    ws.sense[1:m] .= 0
+    ids = findall(!,redundant)
+    is_copy(i,j) = abs(ws.bth[i]-ws.bth[j]) ≤ 1e-10 && norm(view(ws.Ath,:,i)-view(ws.Ath,:,j)) < 1e-10
+    return [j for (k,j) in enumerate(ids) if !any(i -> is_copy(i,j), view(ids,1:k-1))]
 end
 ## Check rank
 islowrank(prob::Union{MPLDP,MPVI},ws) = rank(view(prob.AHinvA,ws.AS,ws.AS))<ws.nAS
@@ -366,13 +434,11 @@ function compute_AS0(mpLDP::MPLDP,Θ)
     end
 
     # Solve lifted feasibility problem in (x,θ)-space to find initial point 
-    Alift = [-mpLDP.d[1:end-1,:]' mpLDP.M; Θ.A' zeros(length(Θ.b),mpLDP.n)]
-    x,_,exitflag,info= DAQPBase.quadprog(zeros(0,0),zeros(0),Alift,[mpLDP.d[end,:];Θ.b],Float64[],senses);
-    if exitflag != 1
+    θ = feasible_parameter(mpLDP,Θ,senses)
+    if isnothing(θ)
         @warn "There is no parameter that makes the problem feasible"
         return nothing
     end
-    θ = x[1:mpLDP.n_theta]
     _,_,exitflag,info= DAQPBase.quadprog(zeros(0,0),zeros(0),mpLDP.M,mpLDP.d'*[θ;1],Float64[],senses);
     return mpLDP.eq_ids ∪ findall(abs.(info.λ).> 0)
 end
@@ -382,7 +448,7 @@ function compute_AS0(mpp::Union{MPQP,MPVI},Θ)
     senses[mpp.eq_ids] .= DAQPBase.EQUALITY
     if(isempty(Θ.A) || all(Θ.b .>= 0)) # if origin is feasible
         if(mpp isa MPVI)
-            bupper,blower = mpp.B[end,:], fill(-1e30,size(mpp.B,2)); 
+            bupper,blower = mpp.B[end,:], fill(-1e30,size(mpp.B,2));
             blower[mpp.eq_ids] = bupper[mpp.eq_ids];
             x,λ,exitflag,info = DAQPBase.avi(mpp.H,mpp.F[end,:],mpp.A,bupper,blower)
         else # MPLP
@@ -394,19 +460,17 @@ function compute_AS0(mpp::Union{MPQP,MPVI},Θ)
         exitflag == 1 && return findall(abs.(info.λ).> 0)
     end
 
-    Alift = [-mpp.B[1:end-1,:]' mpp.A; Θ.A' zeros(length(Θ.b),mpp.n)]
     # Solve lifted feasibility problem in (x,θ)-space to find initial point 
-    x,_,exitflag,info= DAQPBase.quadprog(zeros(0,0),zeros(0),Alift,[mpp.B[end,:];Θ.b],Float64[],senses);
-    if exitflag != 1
+    θ = feasible_parameter(mpp,Θ,senses)
+    if isnothing(θ)
         @warn "There is no parameter that makes the problem feasible"
         return nothing
     end
 
-    θ = x[1:mpp.n_theta]
     if(mpp isa MPVI)
-        bupper,blower = mpp.A,mpp.B'*[θ;1],fill(-1e30,size(mpp.B,2)); 
+        bupper,blower = mpp.B'*[θ;1],fill(-1e30,size(mpp.B,2));
         blower[mpp.eq_ids] = bupper[mpp.eq_ids];
-        x,fval,exitflag,info.λ = DAQPBase.avi(mpp.H,mpp.F'*[θ;1],bupper,blower)
+        x,λ,exitflag,info = DAQPBase.avi(mpp.H,mpp.F'*[θ;1],mpp.A,bupper,blower)
     else # MPQP
         d = DAQPBase.Model();
         DAQPBase.settings(d,Dict(:eps_prox=>1e-6)) # Since the Hessian is singular
@@ -441,10 +505,8 @@ function get_lims(A,b,W,out_inds)
 end
 ## Do pre-pruning to determine infeasible pairs
 function get_ignore_masks(mpp,Θ,UIntX,id_cands,ws)
-    A,B = (mpp isa MPLDP) ? (mpp.M,mpp.d) : (mpp.A,mpp.B) 
-    m = size(B,2)
-    Alift = [-B[1:end-1,:]' A; Θ.A' zeros(length(Θ.b),mpp.n)]
-    blift = [B[end,:];Θ.b]
+    m = size(mpp.B,2)
+    Alift,blift = lifted_constraints(mpp,Θ)
     senses = zeros(Cint,m+length(Θ.b));
     senses[mpp.eq_ids] .= DAQPBase.EQUALITY
 
@@ -464,7 +526,7 @@ function get_ignore_masks(mpp,Θ,UIntX,id_cands,ws)
         # Solve lifted feasibility problem in (x,θ)-space (only the sense changes => reuse the workspace)
         exitflag = DAQPBase.solve(feas_ws)[3]
         ws.nLPs+=1
-        if exitflag < 0  
+        if exitflag == -1 # (infeasible)
             ignore_masks[i] |= (UIntX(1) << (j-1))
             ignore_masks[j] |= (UIntX(1) << (i-1))
         end

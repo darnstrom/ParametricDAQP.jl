@@ -359,7 +359,7 @@ function is_bounded_below(ws, c, t, A1, b1, A2, b2; point=nothing)
         is_inside(θ,ws,m;tol=1e-8) && dot(c,θ) < t-tol && return false
     end
     x,exitflag = solve_lp(c, [A1 A2], [b1; b2])
-    return exitflag != 1 || dot(c,x) ≥ t
+    return exitflag == 1 && dot(c,x) ≥ t # (false if inconclusive)
 end
 
 function set_sing_tol(p,tol)
@@ -379,7 +379,7 @@ function is_nonempty(ws, m)
         unsafe_store!(Ptr{Cint}(ws.p+fieldoffset(DAQPBase.Workspace,4)),0)
         exitflag = ccall((:daqp_ldp,DAQPBase.libdaqp), Int32, (Ptr{Cvoid},), ws.p)
         nonempty = exitflag == 1
-        conclusive = nonempty || (exitflag == -1 && is_infeasibility_proven(ws))
+        conclusive = nonempty || (exitflag == -1 && is_infeasibility_proven(ws.p,ws.A,ws.b))
         DAQPBase.reset(ws.p) # Clean workspace for the next solve
         if conclusive
             k > 1 && set_sing_tol(ws.p,1e-15)
@@ -390,23 +390,28 @@ function is_nonempty(ws, m)
     return true
 end
 
-# With λ ≥ 0, all points in the set satisfy 0 ≤ b'λ - θ'(Aλ) ≤ b'λ + ‖θ‖‖Aλ‖, where ‖θ‖ ≤ √n_θ since θ ∈ [-1,1]
-# => the set is empty if the right-hand side is negative
-function is_infeasibility_proven(ws)
-    d_work = unsafe_load(Ptr{DAQPBase.Workspace}(ws.p))
-    nth, bλ, Aλ2 = size(ws.A,1), 0.0, 0.0
-    for k in 1:d_work.n_active
-        λ = max(unsafe_load(d_work.lam_star,k),0.0) # (can be slightly negative due to rounding)
-        bλ += λ*ws.b[unsafe_load(d_work.WS,k)+1]
+# With λ ≥ 0 (except for the constraint eq, if it is an equality), all points in the set satisfy
+# 0 ≤ b'λ - θ'(Aλ) ≤ b'λ + ‖Aλ‖₁ since θ ∈ [-1,1] => the set is empty if the right-hand side is negative
+function is_infeasibility_proven(p, A, b; eq=0)
+    d_work = unsafe_load(Ptr{DAQPBase.Workspace}(p))
+    function multiplier(k) # (can be slightly negative due to rounding)
+        id, λ = unsafe_load(d_work.WS,k)+1, unsafe_load(d_work.lam_star,k)
+        return id, id == eq ? λ : max(λ,0.0)
     end
-    for i in 1:nth
+    bλ, Aλ1 = 0.0, 0.0
+    for k in 1:d_work.n_active
+        id, λ = multiplier(k)
+        bλ += λ*b[id]
+    end
+    for i in axes(A,1)
         v = 0.0
         for k in 1:d_work.n_active
-            v += max(unsafe_load(d_work.lam_star,k),0.0)*ws.A[i,unsafe_load(d_work.WS,k)+1]
+            id, λ = multiplier(k)
+            v += λ*A[i,id]
         end
-        Aλ2 += v^2
+        Aλ1 += abs(v)
     end
-    return bλ + sqrt(nth*Aλ2) < 0
+    return bλ + Aλ1 < 0
 end
 
 function setup_daqp_workspace(n_theta, nc_max = 250)
