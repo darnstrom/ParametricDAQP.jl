@@ -432,7 +432,7 @@ function get_lims(A,b,W,out_inds)
         for (i,a) = enumerate(eachrow(A))
             if(a[id] == 1) &&  sum(!=(0),a) == 1 && iszero(W[i,:])
                 zlims[k,2] = min(b[i],zlims[k,2])
-            elseif(a[id] == -1) &&  sum(!=(0),a) == 1
+            elseif(a[id] == -1) &&  sum(!=(0),a) == 1 && iszero(W[i,:])
                 zlims[k,1] = max(-b[i],zlims[k,1])
             end
         end
