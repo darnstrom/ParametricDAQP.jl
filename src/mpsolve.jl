@@ -25,7 +25,7 @@ function mpsolve(mpQP,Θ;opts=nothing, AS0 = nothing)
         opts.verbose > 0 && @warn "θ$fix_ids fixed at $fix_vals"
         free_ids = setdiff(1:length(Θ.ub),fix_ids)
         if hasproperty(Θ,:A)
-            Θ=(A=Θ.A[free_ids,:], b = Θ.b+Θ.A[fix_ids,:]'*fix_vals, 
+            Θ=(A=Θ.A[free_ids,:], b = Θ.b-Θ.A[fix_ids,:]'*fix_vals,
                lb=Θ.lb[free_ids],ub=Θ.ub[free_ids])
         else
             Θ=(lb=Θ.lb[free_ids],ub=Θ.ub[free_ids])
@@ -347,7 +347,7 @@ function compute_λ(ws,prob::MPQP,opts)
 
     Hr = Z'*prob.H*Z
     C = cholesky(Hr,check=false)
-    if(!issuccess(C))
+    if(!is_nonsingular(C,Hr))
         return false,true# do not explore up, explore down
     end
     ws.intAS = findall(ws.AS)

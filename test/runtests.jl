@@ -1315,3 +1315,95 @@ end
         end
     end
 end
+
+@testset "Trees and certificates for ill-conditioned problems" begin
+    for (mpQP,Θ) in include("ill_conditioned.jl")
+        sol,_ = ParametricDAQP.mpsolve(mpQP,Θ)
+        bst = ParametricDAQP.build_tree(sol;clipping=true,verbose=0)
+        @test ParametricDAQP.certify_tree(bst,sol;verbose=0).max_error < 1e-4
+    end
+end
+
+@testset "Needed halfplanes are kept" begin
+    # MPC of a triple integrator, with bounds on the input and the states
+    N, Ad, Bd = 5, [1 0.1 0.005; 0 1 0.1; 0 0 1], [1.7e-4; 0.005; 0.1]
+    Φ = reduce(vcat, Ad^k for k in 1:N)
+    Γ = reduce(vcat, reduce(hcat, i ≥ j ? Ad^(i-j)*Bd : zeros(3) for j in 1:N) for i in 1:N)
+    mpQP = (H=Γ'*Γ+I, f=zeros(N), F=Γ'*Φ, A=[I(N);-I(N);Γ;-Γ], b=[ones(2N);fill(4.0,6N)], B=[zeros(2N,3);-Φ;Φ], out_inds=[1])
+    sol,_ = ParametricDAQP.mpsolve(mpQP,(lb=fill(-4.0,3),ub=fill(4.0,3)))
+    bst = ParametricDAQP.build_tree(sol;clipping=false,verbose=0)
+    @test ParametricDAQP.certify_tree(bst,sol;verbose=0).certified
+end
+
+@testset "Badly scaled and singular Hessians" begin
+    rng = MersenneTwister(1)
+    n,m,nth = 3,8,2
+    Θ = (lb=-ones(nth),ub=ones(nth))
+    is_covered(sol) = all(!isempty(pointlocation(2*rand(rng,nth).-1,ParametricDAQP.get_critical_regions(sol))) for _ in 1:200)
+    for scale in (1,1e-4,1e-8), k in 1:5
+        M,A,B = randn(rng,n,n),randn(rng,m,n),0.2*randn(rng,m,nth)
+        mpQP = (H=scale*(M*M'+0.1*I), f=randn(rng,n), F=randn(rng,n,nth), A=[A;I(n);-I(n)],
+                b=[rand(rng,m).+0.1+vec(sum(abs,B,dims=2));3*ones(2n)], B=[B;zeros(2n,nth)])
+        @test is_covered(ParametricDAQP.mpsolve(mpQP,Θ)[1])
+    end
+    # Rounding errors can make the pivots positive for singular Hessians
+    for _ in 1:200
+        M = randn(rng,n,n-1)
+        H = M*M'
+        @test ParametricDAQP.setup_mpp((H=H,f=zeros(n),F=zeros(n,nth),A=[I(n);-I(n)],b=ones(2n),B=zeros(2n,nth))) isa ParametricDAQP.MPQP
+    end
+end
+
+@testset "Stages do not depend on the units" begin
+    N, Ad, Bd = 4, [1 0.5; 0 1], [0.125; 0.5]
+    Φ = reduce(vcat, Ad^k for k in 1:N)
+    Γ = reduce(vcat, reduce(hcat, i ≥ j ? Ad^(i-j)*Bd : zeros(2) for j in 1:N) for i in 1:N)
+    stage_ids = [1:N;1:N;repeat(1:N,inner=2);repeat(1:N,inner=2)]
+    function n_regions(sx,su,sJ) # (the states, the inputs, and the objective are scaled)
+        mpQP = (H=sJ*su^2*(Γ'*Γ+0.1*I), f=zeros(N), F=sJ*su*sx*Γ'*Φ, A=su*[I(N);-I(N);Γ;-Γ], b=[ones(2N);fill(3.0,4N)],
+                B=sx*[zeros(2N,2);-Φ;Φ], stage_ids=stage_ids)
+        return ParametricDAQP.mpsolve(mpQP,(lb=fill(-3/sx,2),ub=fill(3/sx,2)))[2].nCR
+    end
+    nref = n_regions(1,1,1)
+    @test all(n_regions(sx,su,sJ) == nref for sx in (1e-4,1e4), su in (1e-4,1e4), sJ in (1e-6,1,1e6))
+end
+
+@testset "Initial active set for bounded parameters" begin
+    # There should be regions if there is a ball of feasible (θ,x) with -1 ≤ θ ≤ 1
+    rng = MersenneTwister(1)
+    n,m,nth = 3,8,2
+    for _ in 1:300
+        A,B,b = randn(rng,m,n),randn(rng,m,nth),randn(rng,m)
+        G = [[-B A]; [I(nth) zeros(nth,n)]; [-I(nth) zeros(nth,n)]]'
+        G,g = G./norm.(eachcol(G))', [b;ones(2nth)]./norm.(eachcol(G))
+        ParametricDAQP.largest_ball(G,g)[2] > 0.01 || continue
+        sol,_ = ParametricDAQP.mpsolve((H=diagm(ones(n)),f=zeros(n),F=zeros(n,nth),A=A,b=b,B=B),(lb=-ones(nth),ub=ones(nth)))
+        @test !isempty(sol.CRs)
+    end
+end
+
+@testset "Fixed parameters in general constraints" begin
+    # θ₁ + θ₂ ≤ 1 with θ₂ = 0.5
+    mpQP = (H=[1.0;;], f=[0.0], F=[1.0 0], A=[1.0;-1;;], b=5*ones(2), B=zeros(2,2))
+    sol,_ = ParametricDAQP.mpsolve(mpQP,(lb=[-1,0.5],ub=[1,0.5],A=[1.0;1;;],b=[1.0]))
+    CRs = ParametricDAQP.get_critical_regions(sol)
+    @test !isempty(pointlocation([0.4],CRs)) && isempty(pointlocation([0.6],CRs))
+end
+
+@testset "Infinite bounds in make_singlesided" begin
+    mpQP = (H=diagm(ones(3)), f=zeros(3), F=zeros(3,1), A=diagm(ones(3)), bu=[1,1e30,1], bl=-ones(3), B=zeros(3,1), senses=zeros(Cint,3))
+    q = ParametricDAQP.make_singlesided(mpQP) # x₁ ≤ 1, x₃ ≤ 1, -x₁ ≤ 1, -x₂ ≤ 1, -x₃ ≤ 1
+    @test q.bounds_table == [3,5,1,4,2]
+end
+
+@testset "mpVI with parameters that are not in [-1,1]" begin
+    # The same problem with θ̃ = 10 θ + 5, where θ₁ + θ₂ ≤ -0.5
+    rng = MersenneTwister(1)
+    n,m,nth = 3,6,2
+    for _ in 1:20
+        M,F,f,A,b,B = randn(rng,n,n),randn(rng,n,nth),randn(rng,n),randn(rng,m,n),rand(rng,m).+0.1,0.1*randn(rng,m,nth)
+        H = M*M'+I+[0 1 0;-1 0 0;0 0 0]
+        n_regions(F,f,B,b,l,u,s) = ParametricDAQP.mpsolve((;H,F,f,A,b,B),(lb=l*ones(nth),ub=u*ones(nth),A=ones(nth,1),b=[s]))[2].nCR
+        @test n_regions(F/10,f-F*ones(nth)/2,B/10,b-B*ones(nth)/2,-5.0,15.0,5.0) == n_regions(F,f,B,b,-1.0,1.0,-0.5)
+    end
+end

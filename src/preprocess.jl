@@ -134,16 +134,10 @@ function make_singlesided(mpp;single_soft=false, eliminate_equalities=false,
     if(!isempty(rm_ids))
         bounds_table[bounds_table[rm_ids]] = bounds_table[rm_ids] # Make other bound point to itself
         # Correct bounds table 
-        rm_offset, keep_ids = 1, Int[]
-        for i in 1:(me+2*mi)
-            if(rm_offset <=length(rm_ids) && i==rm_ids[rm_offset])
-                rm_offset+=1
-            else
-                push!(keep_ids,i)
-            end
-        end
+        keep_ids = setdiff(1:(me+2*mi),rm_ids)
+        new_ids = zeros(Int,me+2*mi); new_ids[keep_ids] = eachindex(keep_ids)
         A,b,B = A[keep_ids,:],b[keep_ids],B[keep_ids,:]
-        senses,prio,bounds_table = senses[keep_ids],prio[keep_ids],bounds_table[keep_ids]
+        senses,prio,bounds_table = senses[keep_ids],prio[keep_ids],new_ids[bounds_table[keep_ids]]
     end
 
     # TODO fix outputs

@@ -19,6 +19,8 @@ struct MPLDP
     norm_factors::Vector{Float64}
     eq_ids::Vector{Int64}
     out_lims::Matrix{Float64}
+    A::Matrix{Float64} # The original constraints A z ≤ B'*[θ;1]
+    B::Matrix{Float64}
 end
 struct MPQP
     H::AbstractMatrix
