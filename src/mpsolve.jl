@@ -6,8 +6,10 @@
 # If stage_ids are not given, stages are detected from the sparsity of the constraints and used if the problem
 # turns out to not be small (unless opts.detect_stages = false). Regions are only obtained when the last stage has been solved.
 # Hence, use detect_stages = false to get as many regions as possible if the time limit might be reached.
+# Equality constraints are eliminated before the problem is solved (unless opts.eliminate_equalities = false).
 function mpsolve(mpQP,Θ;opts=nothing, AS0 = nothing)
     opts = Settings(opts)
+    Θin = Θ
     # Hande bounds 
     Δb = Θ.ub-Θ.lb 
     if any(Δb .< -opts.eps_zero) 
@@ -23,7 +25,7 @@ function mpsolve(mpQP,Θ;opts=nothing, AS0 = nothing)
         opts.verbose > 0 && @warn "θ$fix_ids fixed at $fix_vals"
         free_ids = setdiff(1:length(Θ.ub),fix_ids)
         if hasproperty(Θ,:A)
-            Θ=(A=Θ.A[free_ids,:], b = Θ.b+Θ.A[fix_ids,:]'*fix_vals, 
+            Θ=(A=Θ.A[free_ids,:], b = Θ.b-Θ.A[fix_ids,:]'*fix_vals,
                lb=Θ.lb[free_ids],ub=Θ.ub[free_ids])
         else
             Θ=(lb=Θ.lb[free_ids],ub=Θ.ub[free_ids])
@@ -39,6 +41,9 @@ function mpsolve(mpQP,Θ;opts=nothing, AS0 = nothing)
         F,info = CriticalRegion[], (solve_time = 0, nCR = 0, nLPs = 0, nExplored = 0, used_stages = false, status=:EmptyParameterRegion)
     end
 
+    mirror = mirrored_constraints(prob,Θ)
+    symmetric = !isnothing(mirror)
+
     # Unconstrained case
     if(length(prob.norm_factors) == 0)
         if prob isa MPQP # unconstrained + singular => unbounded
@@ -53,19 +58,29 @@ function mpsolve(mpQP,Θ;opts=nothing, AS0 = nothing)
             F = CriticalRegion[CriticalRegion(Int[],A,b,prob.HinvF,zeros(nth+1,0),zeros(nth))]
             info = (solve_time = 0, nCR = 0, nLPs = 0, nExplored = 0, used_stages = false, status=:Solved)
         end
-        return Solution(prob,F,tf.scaling,tf.center,opts,info.status), info
+        return Solution(prob,F,tf.scaling,tf.center,opts,info.status,symmetric), info
+    end
+
+    # Eliminate equality constraints, and solve the remaining problem
+    if(opts.eliminate_equalities && !isempty(prob.eq_ids) && isnothing(AS0) && hasproperty(mpQP,:b) && !(prob isa MPVI) &&
+       !(haskey(mpQP,:bounds_table) && !isnothing(mpQP.bounds_table)))
+        elim = eliminate_equalities(mpQP, prob.eq_ids)
+        if(!isnothing(elim))
+            sol,info = mpsolve(elim.mpQP,Θin;opts)
+            return expand_solution(sol,prob,elim,fix_ids,fix_vals,symmetric), info
+        end
     end
 
     # Exploit the stages of the constraints, if given
     stagewise = nothing
     if(isnothing(AS0) && hasproperty(mpQP,:b) && prob isa MPLDP)
         if(hasproperty(mpQP,:stage_ids) && !isnothing(mpQP.stage_ids))
-            sol = stagewise_explicit(get_qp(mpQP,Θ0,fix_ids,fix_vals)..., prob, Θ, mpQP.stage_ids; opts)
-            isnothing(sol) || return Solution(prob,sol[1],tf.scaling,tf.center,opts,sol[2].status), sol[2]
+            sol = stagewise_explicit(get_qp(mpQP,Θ0,fix_ids,fix_vals)..., prob, Θ, mpQP.stage_ids; opts, mirror)
+            isnothing(sol) || return Solution(prob,sol[1],tf.scaling,tf.center,opts,sol[2].status,symmetric), sol[2]
         elseif(opts.detect_stages && isempty(prob.eq_ids))
             stage_ids, is_nested = detect_stages(mpQP.A)
             if(is_nested && maximum(stage_ids) > 1) # (used in mpdaqp_explicit if the problem is not small)
-                stagewise = (;limits...)->stagewise_explicit(get_qp(mpQP,Θ0,fix_ids,fix_vals)..., prob, Θ, stage_ids; opts, limits...)
+                stagewise = (;limits...)->stagewise_explicit(get_qp(mpQP,Θ0,fix_ids,fix_vals)..., prob, Θ, stage_ids; opts, mirror, limits...)
             end
         end
     end
@@ -79,7 +94,7 @@ function mpsolve(mpQP,Θ;opts=nothing, AS0 = nothing)
     else # Where the magic happens
         F,info = mpdaqp_explicit(prob,Θ,AS0;opts,stagewise)
     end
-    return Solution(prob,F,tf.scaling,tf.center,opts,info.status), info
+    return Solution(prob,F,tf.scaling,tf.center,opts,info.status,symmetric), info
 end
 ## Method based on combinatorial adjacency 
 # stagewise (optional) is a function that solves the same problem stage by stage, within given limits. This is normally faster
@@ -330,9 +345,9 @@ function compute_λ(ws,prob::MPQP,opts)
     Q *= 1.0 # (to get explicit representation of Q) TODO: do inplace with lmul!
     Y,Z = Q[:,1:ws.nAS], Q[:,ws.nAS+1:end]
 
-    Hr = Z'*prob.H*Z
+    Hr = Symmetric(Z'*prob.H*Z) # (cholesky otherwise fails because of rounding errors)
     C = cholesky(Hr,check=false)
-    if(!issuccess(C))
+    if(!is_nonsingular(C,Hr))
         return false,true# do not explore up, explore down
     end
     ws.intAS = findall(ws.AS)

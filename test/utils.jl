@@ -56,3 +56,12 @@ function evaluate_solution(sol::ParametricDAQP.Solution, θ::Vector{Float64}; ep
         return nothing
     end
 end
+
+# MPC with horizon N, where the inputs and states are limited to ±1 and ±xmax, respectively
+function generate_mpc(A, B, N, xmax)
+    nx, nu = size(B)
+    Φ = reduce(vcat,[A^k for k in 1:N])
+    Γ = reduce(vcat,[reduce(hcat,[k >= j ? A^(k-j)*B : zeros(nx,nu) for j in 1:N]) for k in 1:N])
+    G, W, b = [I(nu*N);Γ], [zeros(nu*N,nx);-Φ], [ones(nu*N);xmax*ones(nx*N)]
+    return (H=Γ'*Γ+0.1*I(nu*N), f=zeros(nu*N), F=Γ'*Φ, A=[G;-G], b=[b;b], B=[W;-W], out_inds=1:nu)
+end

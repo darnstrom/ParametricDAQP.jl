@@ -14,6 +14,8 @@
 # but formulated directly in terms of the mpQP (no time invariance is, for example, required).
 # For MPC, (θ,z₁,...,zₖ₋₁) only enters a tail problem through a few linear combinations (e.g. the state at stage k),
 # so the parameters can be reduced with an SVD.
+# If the solution is symmetric (see symmetry.jl), so are the tail problems, and an active set is optimal if and only if
+# the mirrored one is. Only one active set from each such pair is then considered.
 
 # Stages of the variables (the lowest stage of the constraints that they are part of), and stages of the
 # constraints (the highest stage of the variables that are part of them, which might differ from stage_ids).
@@ -244,11 +246,19 @@ end
 # Find the optimal active sets that are given by tails (from the previous tail problem) ∪ heads, where the heads
 # contain constraints in hrows, and Jh are the variables that are added compared with the previous problem
 # max_work limits the number of tested sets + the number of solved LPs
-function solve_stage(prob, Θ, A, tails, hrows, Jh, never_active, opts, tlimit; is_last=false, max_work=typemax(Int))
+function solve_stage(prob, Θ, A, tails, hrows, Jh, never_active, opts, tlimit; is_last=false, max_work=typemax(Int),
+                     mirror=zeros(Int,size(A,1)))
     heads = head_sets(A[hrows,Jh], length(Jh))
     At = is_last ? nothing : permutedims(A ./ norm.(eachrow(A))) # (normalized rows)
     # LICQ requires that (number of added constraints) + length(head) ≤ length(Jh)
-    items = [(tail, view(heads,1:searchsortedlast(length.(heads),length(Jh)-n))) for (tail,n) in tails]
+    # Only one of two mirrored active sets is needed => also only one of two mirrored heads if the tail is its own mirror
+    hmirror = [something(findfirst(==(mirror[i]),hrows),0) for i in hrows]
+    is_first(AS,mirror) = (other = mirror_AS(AS,mirror); isnothing(other) || AS ≤ other)
+    half = filter(h -> is_first(h,hmirror), heads)
+    items = [(tail, mirror_AS(tail,mirror) == tail ? half : heads, n) for (tail,n) in tails
+             if is_first(tail,mirror) || !haskey(tails,mirror_AS(tail,mirror))]
+    items = [(tail, view(hs,1:searchsortedlast(length.(hs),length(Jh)-n))) for (tail,hs,n) in items]
+    region_limit = any(>(0),mirror) ? cld(opts.region_limit,2) : opts.region_limit
 
     nExplored = sum(length(hs) for (_,hs) in items)
     nExplored > max_work && return CriticalRegion[], Tuple{Vector{Int},Vector{Int}}[], (nLPs=0, nExplored=0, status=:WorkLimitReached)
@@ -258,7 +268,7 @@ function solve_stage(prob, Θ, A, tails, hrows, Jh, never_active, opts, tlimit; 
     wss = [setup_workspace(Θ, size(A,1); opts) for _ in 1:Threads.nthreads()]
     next, nCR, work = Threads.Atomic{Int}(1), Threads.Atomic{Int}(0), Threads.Atomic{Int}(nExplored)
     Threads.@threads for ws in wss
-        while time_ns() ≤ tlimit && !(is_last && nCR[] > opts.region_limit) && work[] ≤ max_work
+        while time_ns() ≤ tlimit && !(is_last && nCR[] > region_limit) && work[] ≤ max_work
             c = Threads.atomic_add!(next,1)
             c ≤ length(items) || break
             nLPs0 = ws.nLPs
@@ -279,13 +289,26 @@ end
 # Number of subsets with at most k of n elements
 n_subsets(n,k) = sum(prod((n-i+1)/i for i in 1:j; init=1.0) for j in 0:min(n,k))
 
+# Use parameters in [-1,1], and scale the variables and the constraints, since the tolerances otherwise depend on the units.
+# (Only active sets are given by the tail problems => nothing has to be scaled back)
+function scale_qp(qp, Θ)
+    center, width = (Θ.lb+Θ.ub)/2, (Θ.ub-Θ.lb)/2
+    sx = [h > 0 ? 1/sqrt(h) : 1.0 for h in diag(qp.H)]
+    A = qp.A.*sx'
+    sr = [(s = norm(a); s > 0 ? 1/s : 1.0) for a in eachrow(A)]
+    return (H=sx.*qp.H.*sx', f=sx.*(qp.f+qp.F*center), F=sx.*qp.F.*width',
+            A=sr.*A, b=sr.*(qp.b+qp.B*center), B=sr.*qp.B.*width')
+end
+
 # Returns nothing if the stage-wise exploration is not applicable. The status is WorkLimitReached if the number of tested
 # sets + the number of solved LPs exceeds max_work.
 # (qp has fields H,f,F,A,b,B, and prob is the corresponding normalized problem with parameters in Θn)
-function stagewise_explicit(qp, Θ, prob::MPLDP, Θn, stage_ids; opts=Settings(), t0=time_ns(), max_work=typemax(Int))
+function stagewise_explicit(qp, Θ, prob::MPLDP, Θn, stage_ids; opts=Settings(), t0=time_ns(), max_work=typemax(Int),
+                            mirror=nothing)
     tlimit = t0 + opts.time_limit*1e9
     m,n = size(qp.A)
     length(stage_ids) == m || throw(ArgumentError("stage_ids should have one element per constraint ($m)"))
+    qp, Θ = scale_qp(qp, Θ), Θn
     var_stages, con_stages = get_stages(qp.A, stage_ids)
     N = maximum(var_stages)
     (N == 1 || !isempty(prob.eq_ids) || any(==(0),con_stages)) && return nothing
@@ -303,6 +326,13 @@ function stagewise_explicit(qp, Θ, prob::MPLDP, Θn, stage_ids; opts=Settings()
         a = [qp.B[i,:]; -qp.A[i,:]]/norm(qp.A[i,:])
         lifted_lp(a,qp,Θ,1:m,zlb,zub) + qp.b[i]/norm(qp.A[i,:]) > 1e-5
     end
+
+    # Only use the symmetry if it respects the stages (and the active sets are stored, to find the mirrored regions)
+    if isnothing(mirror) || !opts.use_symmetry || !(opts.store_AS || opts.store_regions) ||
+        any(i -> mirror[i] > 0 && con_stages[mirror[i]] != con_stages[i], 1:m)
+        mirror = zeros(Int,m)
+    end
+    never_active .|= [j > 0 && never_active[j] for j in mirror]
 
     # Only the active sets are needed from the tails. Moreover, low-dimensional regions should be kept.
     # Such regions can be bounded by almost parallel half planes, which requires a low sing_tol. A primal_tol that is
@@ -336,7 +366,8 @@ function stagewise_explicit(qp, Θ, prob::MPLDP, Θn, stage_ids; opts=Settings()
         tails = extend_tails([(pos[AS],pos[rs]) for (AS,rs) in ASs], length(Jh))
         hrows = pos[findall(i -> con_stages[i] == k && !never_active[i], 1:m)]
         CRs, found, info = solve_stage(probk, Θk, A, tails, hrows, Jh, never_active[rows], optsk, tlimit;
-                                       is_last=k==1, max_work=max_work-nExplored-nLPs)
+                                       is_last=k==1, max_work=max_work-nExplored-nLPs,
+                                       mirror=[j > 0 ? pos[j] : 0 for j in mirror[rows]])
         nLPs += info.nLPs; nExplored += info.nExplored
         ASs = [(rows[AS],rows[rs]) for (AS,rs) in found]
         opts.verbose > 0 && println("Stage $k: $(length(ASs)) active sets ($(size(Θk.A,1)) parameters)")
@@ -346,6 +377,7 @@ function stagewise_explicit(qp, Θ, prob::MPLDP, Θn, stage_ids; opts=Settings()
             break
         end
     end
+    CRs = add_mirrored_regions(CRs,mirror,prob,opts)
     return CRs, (solve_time=(time_ns()-t0)/1e9, nCR=length(CRs), nLPs=nLPs, nExplored=nExplored, used_stages=true, status=status)
 end
 
