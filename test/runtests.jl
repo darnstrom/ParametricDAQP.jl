@@ -993,6 +993,45 @@ end
     @test(norm(x - [1; 0]) <= tol * 10)
 end
 
+@testset "Elimination of equality constraints" begin
+    # MPC with z = (u₀,...,u_{N-1},x₀,...,x_N), the dynamics as equality constraints and |u| ≤ 1, |x| ≤ 1
+    function mpc(nx,N)
+        Ad = exp([zeros(nx-1) I(nx-1); zeros(1,nx)]*0.8)
+        Bd = [0.8^(nx-i+1)/factorial(nx-i+1) for i in 1:nx]
+        nX = nx*(N+1)
+        Aeq = [[zeros(nx,N); -kron(I(N),Bd)] I(nX)-kron(diagm(-1=>ones(N)),Ad)]
+        Ain = kron([1;-1],[I(N) zeros(N,nX); zeros(nx*N,N+nx) I(nx*N)])
+        A = [Aeq; Ain]
+        b = [zeros(nX); ones(size(Ain,1))]
+        B = [I(nx); zeros(size(A,1)-nx,nx)]
+        H = diagm([fill(0.2,N); fill(2.0,nX)])
+        return (H=H, f=zeros(N+nX), F=zeros(N+nX,nx), A=A, b=b, B=B, eq_ids=collect(1:nX), out_inds=1:2), (lb=-ones(nx),ub=ones(nx))
+    end
+    mpQP,Θ = mpc(3,5)
+    opts = Dict(:store_dual=>true)
+    sol,info = ParametricDAQP.mpsolve(mpQP,Θ;opts)
+    sol_ref,_ = ParametricDAQP.mpsolve(mpQP,Θ;opts=Dict(:eliminate_equalities=>false))
+    @test Set(cr.AS for cr in sol.CRs) == Set(cr.AS for cr in sol_ref.CRs)
+    m = length(mpQP.b)
+    senses = zeros(Cint,m); senses[mpQP.eq_ids] .= DAQPBase.EQUALITY
+    for θ in collect.(eachcol(2*rand(3,200).-1))
+        bθ = mpQP.b+mpQP.B*θ
+        x,_,exitflag,info_daqp = DAQPBase.quadprog(mpQP.H,mpQP.f,mpQP.A,bθ,[bθ[mpQP.eq_ids]; fill(-1e30,m-length(mpQP.eq_ids))],senses)
+        exitflag == 1 || continue
+        inds = pointlocation(θ,sol.CRs)
+        @test !isempty(inds)
+        isempty(inds) && continue
+        cr = sol.CRs[inds[1]]
+        @test isapprox(cr.z'*[θ;1], x[1:2], atol=1e-6)
+        λ = zeros(m); λ[cr.AS] = cr.lam'*[θ;1]
+        @test isapprox(λ, info_daqp.λ, atol=1e-6)
+    end
+    # Stages can be used after the elimination
+    mpQP,Θ = mpc(4,6)
+    sol,info = ParametricDAQP.mpsolve(mpQP,Θ)
+    @test info.used_stages
+end
+
 @testset "VI.jl" begin
     # [ 1 1]     [-1]
     # [-1 1] x + [ 1] = 0
