@@ -60,7 +60,31 @@ end
 
 # Center and radius of the largest ball in the intersection of the cell and region r
 function cell_ball(data::TreeCertData, pathA, pathb, r)
-    return largest_ball([pathA data.regA[r]], [pathb; data.regb[r]])
+    A, b = [pathA data.regA[r]], [pathb; data.regb[r]]
+    center, radius = largest_ball(A, b)
+    return isfinite(radius) ? (center, radius) : largest_ball_exact(A, b) # (the LP can fail for thin sets)
+end
+
+# As largest_ball (for sets in -1 ≤ θ ≤ 1), but in extended precision, which is slow but reliable also for very thin sets.
+# The dual, min b'λ s.t. Aλ = 0, sum(λ) = 1, λ ≥ 0, is solved with the simplex method (with Bland's rule => no cycling).
+# With the box included in the constraints, the columns e₁,...,eₙ,-e₁ give an initial basis
+function largest_ball_exact(A, b; max_iter=10000)
+    nth, tol = size(A,1), big"1e-40"
+    G = BigFloat[I(nth) -I(nth) A; ones(1,2nth+length(b))]
+    h = BigFloat[ones(2nth); b]
+    basis = collect(1:nth+1)
+    for _ in 1:max_iter
+        F = lu(G[:,basis])
+        y = F'\h[basis] # (center and radius)
+        enter = findfirst(j -> h[j]-dot(view(G,:,j),y) < -tol, eachindex(h))
+        isnothing(enter) && return Float64.(y[1:nth]), Float64(y[end])
+        λ, d = F\[zeros(BigFloat,nth); 1], F\G[:,enter]
+        ratios = [d[i] > tol ? max(λ[i],0)/d[i] : BigFloat(Inf) for i in 1:nth+1]
+        step = minimum(ratios)
+        leave = argmin([ratios[i] ≤ step+tol ? basis[i] : typemax(Int) for i in 1:nth+1])
+        basis[leave] = enter
+    end
+    return fill(NaN,nth), -Inf
 end
 
 # The two children of an internal node
