@@ -1329,6 +1329,24 @@ end
     end
 end
 
+@testset "Largest ball in thin sets" begin
+    rng = MersenneTwister(1)
+    for nth in (2,4,7), radius in (0.0,1e-12,1e-9,1e-5,1e-2), width in (1.0,1e-4,1e-7)
+        # A simplex around a ball, where the normals are almost in a hyperplane if width is small
+        V = randn(rng,nth,nth); V[end,:] *= width
+        A = [V -V*(0.1 .+ rand(rng,nth))]
+        A ./= norm.(eachcol(A))'
+        center = 0.5*(2*rand(rng,nth).-1)
+        b = Float64.(big.(A)'*center .+ radius)
+        # Redundant constraints
+        A2 = randn(rng,nth,10); A2 ./= norm.(eachcol(A2))'
+        A, b = [A2 A], [A2'*center .+ radius .+ rand(rng,10); b]
+        c,r = ParametricDAQP.largest_ball_exact([A I(nth) -I(nth)],[b;ones(2nth)])
+        @test r ≈ radius atol=1e-14
+        @test all(A'*c .+ r .≤ b .+ 1e-14)
+    end
+end
+
 @testset "Needed halfplanes are kept" begin
     # MPC of a triple integrator, with bounds on the input and the states
     N, Ad, Bd = 5, [1 0.1 0.005; 0 1 0.1; 0 0 1], [1.7e-4; 0.005; 0.1]
