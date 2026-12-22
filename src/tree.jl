@@ -330,8 +330,11 @@ function solve_lp(c, A, b)
     exitflag,_ = DAQPBase.setup(d, zeros(0,0), c, Matrix(A'), b, fill(-1e30,m), zeros(Cint,m))
     exitflag < 0 && return zeros(0), exitflag
     x,_,exitflag,_ = DAQPBase.solve(d)
+    # DAQP can incorrectly report that x is optimal for ill-conditioned LPs => check that x is feasible
+    exitflag == 1 && !is_feasible(x,A,b) && return x, 0
     return x, exitflag
 end
+is_feasible(x, A, b; tol=1e-7) = all(dot(a,x) ≤ bi + tol*max(1,norm(a)) for (a,bi) in zip(eachcol(A),b))
 
 # Center and radius of the largest ball in {θ : A'θ ≤ b} (where the columns of A have norm 1)
 function largest_ball(A, b)
